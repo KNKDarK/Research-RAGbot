@@ -1,0 +1,157 @@
+"""FastAPI composition root (Phase 1 foundation).
+
+``create_app`` wires settings, structured logging, the consistent
+error envelope, the health router, and the application lifespan.
+The lifespan is the only place that initializes resources: it creates
+the application-data directories, opens SQLite, and applies migrations
+before serving, and releases them on shutdown. Importing this module
+(with its module-level ``app`` for ``uvicorn ragbot.main:app``) performs
+no filesystem or network I/O, so the backend starts with no Ollama,
+Qdrant, or GPU present — readiness reports exactly that.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sys
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from ragbot import __version__
+from ragbot.api.health import router as health_router
+from ragbot.config import Settings
+from ragbot.storage.database import Database
+
+__all__ = ["app", "configure_logging", "create_app"]
+
+
+class _JsonFormatter(logging.Formatter):
+    """One JSON object per log line: timestamp, level, logger, message."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        if record.exc_info and record.exc_info[0] is not None:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, default=str)
+
+
+def configure_logging(settings: Settings) -> logging.Logger:
+    """Configure the ``ragbot`` logger with JSON-to-stdout (idempotent)."""
+    logger = logging.getLogger("ragbot")
+    logger.setLevel(settings.log_level)
+    logger.handlers.clear()
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(_JsonFormatter())
+    logger.addHandler(handler)
+    logger.propagate = False
+    return logger
+
+
+def _error_body(
+    code: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {"error": {"code": code, "message": message, "details": details}}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings: Settings = app.state.settings
+    logger = logging.getLogger("ragbot")
+    database = Database(settings.resolved_database_path)
+    version = database.initialize(
+        files_dir=settings.resolved_files_dir,
+        runtime_dir=settings.resolved_runtime_dir,
+    )
+    app.state.database = database
+    app.state.ready = True
+    logger.info(
+        "backend started (sqlite database_name=%s schema_version=%s)",
+        settings.resolved_database_path.name,
+        version,
+    )
+    try:
+        yield
+    finally:
+        app.state.ready = False
+        app.state.database = None
+        database.close()
+        logger.info("backend stopped")
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Build the application. ``settings=None`` reads the environment."""
+    resolved = settings if settings is not None else Settings.from_env()
+    logger = configure_logging(resolved)
+
+    app = FastAPI(
+        title="Local RAG Research Assistant",
+        version=__version__,
+        lifespan=lifespan,
+    )
+    app.state.settings = resolved
+    app.state.database = None
+    app.state.ready = False
+
+    @app.middleware("http")
+    async def request_id_middleware(request: Request, call_next: Any) -> Any:
+        request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        code = "not_found" if exc.status_code == 404 else "http_error"
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_error_body(code, str(exc.detail)),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        # exc.errors() may embed non-JSON values (e.g. ctx errors); sanitise.
+        errors = json.loads(json.dumps(exc.errors(), default=str))
+        return JSONResponse(
+            status_code=422,
+            content=_error_body(
+                "validation_error",
+                "request validation failed",
+                details={"errors": errors},
+            ),
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        logger.exception("unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content=_error_body("internal_error", "internal server error"),
+        )
+
+    app.include_router(health_router)
+    return app
+
+
+app = create_app()

@@ -150,3 +150,54 @@ def test_importing_backend_modules_sets_no_gpu_env_overrides() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_storage_paths_default_under_app_data_dir(tmp_path: Path) -> None:
+    settings = Settings.from_env({"RAG_APP_DATA_DIR": str(tmp_path / "appdata")})
+    assert settings.app_data_dir == tmp_path / "appdata"
+    assert settings.resolved_database_path == tmp_path / "appdata" / "ragbot.sqlite3"
+    assert settings.resolved_files_dir == tmp_path / "appdata" / "files"
+    assert settings.resolved_runtime_dir == tmp_path / "appdata" / "runtime"
+    # Construction alone creates nothing on disk.
+    assert not (tmp_path / "appdata").exists()
+
+
+def test_app_data_dir_takes_precedence_over_legacy_data_dir(tmp_path: Path) -> None:
+    settings = Settings.from_env(
+        {
+            "RAG_DATA_DIR": str(tmp_path / "legacy"),
+            "RAG_APP_DATA_DIR": str(tmp_path / "target"),
+            "RAG_DATABASE_PATH": str(tmp_path / "custom" / "state.sqlite3"),
+            "RAG_LOG_LEVEL": "debug",
+        }
+    )
+    assert settings.data_dir == tmp_path / "target"
+    assert settings.resolved_database_path == tmp_path / "custom" / "state.sqlite3"
+    assert settings.log_level == "DEBUG"
+
+
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({"RAG_BIND_HOST": "0.0.0.0"}, "all-interfaces"),
+        ({"RAG_BIND_HOST": "::"}, "all-interfaces"),
+        ({"RAG_LOG_LEVEL": "TRACE"}, "log_level"),
+        ({"RAG_DATABASE_PATH": "state.txt"}, "database_path"),
+        (
+            {"RAG_FILES_DIR": "same", "RAG_RUNTIME_DIR": "same"},
+            "disjoint",
+        ),
+        (
+            {
+                "RAG_APP_DATA_DIR": "appdata",
+                "RAG_DATABASE_PATH": "appdata/files/ragbot.sqlite3",
+            },
+            "inside files_dir",
+        ),
+    ],
+)
+def test_unsafe_or_contradictory_storage_config_rejected(
+    env: dict[str, str], match: str
+) -> None:
+    with pytest.raises(ConfigurationError, match=match):
+        Settings.from_env(env)

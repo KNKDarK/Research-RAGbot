@@ -1,40 +1,47 @@
-# Implementation Plan: Phase 1 Backend Foundation Extraction
+# Implementation Plan: Phase 1 Backend Foundation and SQLite Storage
 
 ## Summary
 
-Create `backend/ragbot` (stdlib-only in this phase) containing the
-extracted pieces of `engine.py`: `config.py` (settings + validation),
-`documents.py` (typed document/chunk models), and
-`providers/` (`base.py` protocols + `ollama.py` HTTP client with an
-injectable transport). The legacy flat application is preserved
-byte-for-byte until feature parity.
+Extend the extracted `backend/ragbot` package (config, document models,
+Ollama provider) with: storage-directory settings; `storage/` package
+(database connections, append-only migrations, records, state machines,
+focused repositories for documents/jobs/chats/catalog); and a FastAPI
+composition root (`main.py`) whose lifespan initializes SQLite, with
+`api/health.py` liveness/readiness, JSON logging, request IDs, and a
+consistent error envelope. Dependencies: FastAPI + uvicorn (runtime),
+httpx/pytest/ruff/mypy (dev), locked via `backend/uv.lock` (`uv lock`).
 
 ## Technical Context
 
-- Runtime: Python 3.11 (backend target; local sandbox is 3.11.2).
-- Runtime dependencies added: none for Phase 1 (no LangChain, no
-  FastAPI, no model downloads).
-- Dev checks mirror the repo conventions: pytest, Ruff, Mypy.
-- External services: a locally running Ollama server is used only by
-  the opt-in `integration`-marked test, which reads version/model
-  metadata and skips when unreachable.
+- Runtime: Python 3.11; SQL via stdlib `sqlite3` (no ORM framework).
+- Tooling: uv for environment/lock (`uv sync --extra dev`,
+  `uv lock`), pytest/Ruff/mypy configured in `backend/pyproject.toml`.
+- Data: `<app_data>/ragbot.sqlite3` (+ WAL siblings), `files/`,
+  `runtime/` under the configurable application-data root.
 
 ## Steps
 
-1. Add `backend/pyproject.toml`, `backend/.env.example`, package
-   skeleton with side-effect-free imports.
-2. Implement `Settings.from_env` with documented defaults, placeholder
-   rejection for `RAG_LLM_MODEL`, and range validation.
-3. Implement document models with 1-based page ranges, SHA-256 and
-   filename validation, and tested legacy conversions.
-4. Implement `OllamaClient` (version/tags/embed/generate) behind
-   provider protocols, with typed errors and injectable transport.
-5. Add unit tests (fake transport) + skipped-by-default integration
-   test; run pytest, Ruff check/format, and Mypy in `backend/`.
+1. Extend settings: app-data/database/files/runtime paths with
+   derived defaults and contradictory-layout validation; loopback-only
+   bind validation; log level.
+2. Add migrations (schema v1: documents, paper_metadata,
+   parent_sections, chunks, chats, messages, message_citations,
+   ingestion_jobs, index_manifests, settings) applied transactionally
+   and recorded in `schema_migrations`.
+3. Add repositories + records + document/job state machines with
+   validated transitions and atomic bundle inserts.
+4. Add FastAPI factory + lifespan + health/readiness + error envelope
+   + structured logging; module-level `app` for uvicorn.
+5. Tests in temporary directories: config, migrations (empty +
+   repeated + rollback), FK/uniqueness/transactions, state machines,
+   health/readiness with unavailable externals, startup/shutdown.
+6. Document setup/commands/storage approach in `backend/README.md`;
+   minimal status line in root `README.md`.
 
 ## Validation
 
-- `cd backend && python -m pytest`
-- `cd backend && python -m ruff check .`
-- `cd backend && python -m ruff format --check .`
-- `cd backend && python -m mypy ragbot`
+- `cd backend && uv run pytest -q` (or venv equivalent)
+- `cd backend && uv run ruff check .`
+- `cd backend && uv run ruff format --check .`
+- `cd backend && uv run mypy ragbot`
+- Manual uvicorn smoke: health + ready against a temp app-data dir.

@@ -103,7 +103,17 @@ class Settings:
     offload_cooldown_seconds: int = 120
     offload_max_layer_step: int = 2
     offload_min_improvement: float = 0.15
+    log_level: str = "INFO"
+    # ``data_dir`` is the application-data root (aliased as ``app_data_dir``).
+    # The three optional paths default, via the ``resolved_*`` properties,
+    # to ``<data_dir>/ragbot.sqlite3``, ``<data_dir>/files`` (content-
+    # addressed originals, later phase), and ``<data_dir>/runtime``.
+    # Configuration never creates these directories; the application
+    # lifespan does that at startup.
     data_dir: Path = Path("data")
+    database_path: Path | None = None
+    files_dir: Path | None = None
+    runtime_dir: Path | None = None
 
     def __post_init__(self) -> None:
         # --- generation model: never invented, never a placeholder ---
@@ -126,6 +136,7 @@ class Settings:
             "runtime_provider",
             "environment",
             "bind_host",
+            "log_level",
         ):
             value = getattr(self, field_name)
             if not isinstance(value, str) or not value.strip():
@@ -153,7 +164,34 @@ class Settings:
         object.__setattr__(
             self, "qdrant_url", _validate_url("qdrant_url", self.qdrant_url)
         )
-        object.__setattr__(self, "data_dir", Path(self.data_dir))
+        object.__setattr__(self, "data_dir", Path(self.data_dir).expanduser())
+        for field_name in ("database_path", "files_dir", "runtime_dir"):
+            value = getattr(self, field_name)
+            if value is not None:
+                object.__setattr__(self, field_name, Path(value).expanduser())
+
+        log_level = self.log_level.upper()
+        if log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ConfigurationError(
+                "log_level must be one of DEBUG/INFO/WARNING/ERROR/CRITICAL, "
+                f"got {self.log_level!r}"
+            )
+        object.__setattr__(self, "log_level", log_level)
+
+        if self.bind_host in {"0.0.0.0", "::", "*"}:
+            raise ConfigurationError(
+                "bind_host must not be an all-interfaces address; bind to "
+                "127.0.0.1 (the default) for this local-only backend"
+            )
+
+        if self.database_path is not None and self.database_path.suffix not in {
+            ".sqlite3",
+            ".db",
+        }:
+            raise ConfigurationError(
+                f"database_path must end in .sqlite3 or .db, got {self.database_path!r}"
+            )
+        self._validate_directory_layout()
 
         if not 1 <= self.api_port <= 65535:
             raise ConfigurationError(
@@ -198,6 +236,51 @@ class Settings:
             )
         if self.parent_target_size < self.child_chunk_size:
             raise ConfigurationError("parent_target_size must be >= child_chunk_size")
+
+    # -- derived storage locations -------------------------------------------
+    # ``absolute()`` only normalises against the current directory; it
+    # creates nothing and follows no symlinks, keeping construction pure.
+
+    @property
+    def app_data_dir(self) -> Path:
+        """Application-data root (``data_dir``)."""
+        return Path(self.data_dir)
+
+    @property
+    def resolved_database_path(self) -> Path:
+        if self.database_path is not None:
+            return Path(self.database_path)
+        return self.app_data_dir / "ragbot.sqlite3"
+
+    @property
+    def resolved_files_dir(self) -> Path:
+        if self.files_dir is not None:
+            return Path(self.files_dir)
+        return self.app_data_dir / "files"
+
+    @property
+    def resolved_runtime_dir(self) -> Path:
+        if self.runtime_dir is not None:
+            return Path(self.runtime_dir)
+        return self.app_data_dir / "runtime"
+
+    def _validate_directory_layout(self) -> None:
+        database = self.resolved_database_path.absolute()
+        files = self.resolved_files_dir.absolute()
+        runtime = self.resolved_runtime_dir.absolute()
+        if database in (files, runtime):
+            raise ConfigurationError(
+                "database_path must be a file path, not the files/runtime directory"
+            )
+        if files == runtime or files in runtime.parents or runtime in files.parents:
+            raise ConfigurationError(
+                "files_dir and runtime_dir must be separate, disjoint directories"
+            )
+        if files in database.parents:
+            raise ConfigurationError(
+                "database_path must not be inside files_dir "
+                "(reserved for content-addressed original files)"
+            )
 
     def require_llm_model(self) -> str:
         """Return the exact configured generation model tag or fail clearly."""
@@ -310,5 +393,16 @@ class Settings:
             offload_cooldown_seconds=get_int("RAG_OFFLOAD_COOLDOWN_SECONDS", 120),
             offload_max_layer_step=get_int("RAG_OFFLOAD_MAX_LAYER_STEP", 2),
             offload_min_improvement=get_float("RAG_OFFLOAD_MIN_IMPROVEMENT", 0.15),
-            data_dir=Path(get_str("RAG_DATA_DIR", "data") or "data"),
+            log_level=get_str("RAG_LOG_LEVEL", "INFO") or "INFO",
+            # RAG_APP_DATA_DIR (target name) wins over legacy RAG_DATA_DIR.
+            data_dir=Path(
+                get_str("RAG_APP_DATA_DIR") or get_str("RAG_DATA_DIR", "data") or "data"
+            ),
+            database_path=(
+                Path(value) if (value := get_str("RAG_DATABASE_PATH")) else None
+            ),
+            files_dir=Path(value) if (value := get_str("RAG_FILES_DIR")) else None,
+            runtime_dir=(
+                Path(value) if (value := get_str("RAG_RUNTIME_DIR")) else None
+            ),
         )

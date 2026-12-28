@@ -1,8 +1,11 @@
 # Target backend project (README: backend/pyproject.toml).
-# Phase 1 has no runtime dependencies: the extracted configuration,
-# document-model, and Ollama-access code uses only the standard library.
-# The legacy root requirements.txt / pyproject.toml are preserved
-# untouched until the replacement reaches feature parity.
+# Phase 1 foundation: stdlib configuration/document/Ollama-access code
+# plus FastAPI/uvicorn for the HTTP composition root. Embeddings,
+# Qdrant, parsing, and generation providers are later phases and are
+# deliberately not dependencies yet. The legacy root
+# requirements.txt / pyproject.toml are preserved untouched until the
+# replacement reaches feature parity. Resolve and commit the lock
+# with the selected tool: `uv lock` (backend/uv.lock).
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
@@ -11,15 +14,19 @@ build-backend = "setuptools.build_meta"
 name = "ragbot-backend"
 version = "0.1.0"
 description = "Local-first RAG research assistant backend (target v1, Phase 1 foundation)"
-readme = "../README.md"
+readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.30,<1.0",
+]
 
 [project.optional-dependencies]
 dev = [
-    "mypy",
-    "pytest",
-    "ruff",
+    "httpx>=0.27,<1.0",
+    "mypy>=1.11,<3.0",
+    "pytest>=8.0,<10.0",
+    "ruff>=0.6,<1.0",
 ]
 
 [tool.setuptools.packages.find]

@@ -1,0 +1,328 @@
+"""Typed records mirroring SQLite rows.
+
+Repositories return these instead of ``sqlite3.Row`` so callers (future
+API/services) never depend on SQL result shapes. JSON columns
+(``authors_json``, ``metadata_json``) are decoded here, once.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+from ragbot.documents import DocumentOrigin
+from ragbot.storage.states import DocumentStatus, IngestionJobStatus
+
+__all__ = [
+    "ChatRecord",
+    "ChunkRecord",
+    "CitationRecord",
+    "DocumentRecord",
+    "IndexManifestRecord",
+    "IndexManifestStatus",
+    "IngestionJobRecord",
+    "MessageRecord",
+    "PaperMetadataRecord",
+    "ParentSectionRecord",
+]
+
+
+class IndexManifestStatus(StrEnum):
+    BUILDING = "building"
+    ACTIVE = "active"
+    RETIRED = "retired"
+    FAILED = "failed"
+
+
+def _loads_object(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _loads_str_list(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        return ()
+    return tuple(str(item) for item in parsed)
+
+
+@dataclass(frozen=True)
+class DocumentRecord:
+    id: str
+    collection_id: str
+    original_filename: str
+    content_hash: str
+    storage_path: str | None
+    origin: DocumentOrigin
+    status: DocumentStatus
+    parser_version: str | None
+    chunker_version: str | None
+    embedding_model: str | None
+    index_version: str | None
+    page_count: int | None
+    error_message: str | None
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> DocumentRecord:
+        return cls(
+            id=row["id"],
+            collection_id=row["collection_id"],
+            original_filename=row["original_filename"],
+            content_hash=row["content_hash"],
+            storage_path=row["storage_path"],
+            origin=DocumentOrigin(row["origin"]),
+            status=DocumentStatus(row["status"]),
+            parser_version=row["parser_version"],
+            chunker_version=row["chunker_version"],
+            embedding_model=row["embedding_model"],
+            index_version=row["index_version"],
+            page_count=row["page_count"],
+            error_message=row["error_message"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+
+@dataclass(frozen=True)
+class PaperMetadataRecord:
+    document_id: str
+    title: str | None
+    authors: tuple[str, ...]
+    year: int | None
+    doi: str | None
+    venue: str | None
+    abstract: str | None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> PaperMetadataRecord:
+        return cls(
+            document_id=row["document_id"],
+            title=row["title"],
+            authors=_loads_str_list(row["authors_json"]),
+            year=row["year"],
+            doi=row["doi"],
+            venue=row["venue"],
+            abstract=row["abstract"],
+            metadata=_loads_object(row["metadata_json"]),
+        )
+
+
+@dataclass(frozen=True)
+class ParentSectionRecord:
+    id: str
+    document_id: str
+    ordinal: int
+    section_title: str | None
+    page_start: int | None
+    page_end: int | None
+    text: str
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> ParentSectionRecord:
+        return cls(
+            id=row["id"],
+            document_id=row["document_id"],
+            ordinal=row["ordinal"],
+            section_title=row["section_title"],
+            page_start=row["page_start"],
+            page_end=row["page_end"],
+            text=row["text"],
+            created_at=row["created_at"],
+        )
+
+
+@dataclass(frozen=True)
+class ChunkRecord:
+    id: str
+    document_id: str
+    parent_id: str | None
+    collection_id: str
+    ordinal: int
+    text: str
+    original_filename: str
+    content_hash: str
+    section_title: str | None
+    page_start: int | None
+    page_end: int | None
+    parser_version: str
+    chunker_version: str
+    embedding_model: str
+    index_version: str
+    origin: DocumentOrigin
+    bbox_x0: float | None
+    bbox_y0: float | None
+    bbox_x1: float | None
+    bbox_y1: float | None
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> ChunkRecord:
+        return cls(
+            id=row["id"],
+            document_id=row["document_id"],
+            parent_id=row["parent_id"],
+            collection_id=row["collection_id"],
+            ordinal=row["ordinal"],
+            text=row["text"],
+            original_filename=row["original_filename"],
+            content_hash=row["content_hash"],
+            section_title=row["section_title"],
+            page_start=row["page_start"],
+            page_end=row["page_end"],
+            parser_version=row["parser_version"],
+            chunker_version=row["chunker_version"],
+            embedding_model=row["embedding_model"],
+            index_version=row["index_version"],
+            origin=DocumentOrigin(row["origin"]),
+            bbox_x0=row["bbox_x0"],
+            bbox_y0=row["bbox_y0"],
+            bbox_x1=row["bbox_x1"],
+            bbox_y1=row["bbox_y1"],
+            created_at=row["created_at"],
+        )
+
+    @property
+    def bbox(self) -> tuple[float, float, float, float] | None:
+        if None in (self.bbox_x0, self.bbox_y0, self.bbox_x1, self.bbox_y1):
+            return None
+        return (self.bbox_x0, self.bbox_y0, self.bbox_x1, self.bbox_y1)  # type: ignore[return-value]
+
+
+@dataclass(frozen=True)
+class IngestionJobRecord:
+    id: str
+    document_id: str | None
+    kind: str
+    status: IngestionJobStatus
+    attempts: int
+    error_message: str | None
+    metadata: dict[str, Any]
+    started_at: str | None
+    finished_at: str | None
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> IngestionJobRecord:
+        return cls(
+            id=row["id"],
+            document_id=row["document_id"],
+            kind=row["kind"],
+            status=IngestionJobStatus(row["status"]),
+            attempts=row["attempts"],
+            error_message=row["error_message"],
+            metadata=_loads_object(row["metadata_json"]),
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+
+@dataclass(frozen=True)
+class ChatRecord:
+    id: str
+    title: str | None
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> ChatRecord:
+        return cls(
+            id=row["id"],
+            title=row["title"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+
+@dataclass(frozen=True)
+class MessageRecord:
+    id: str
+    chat_id: str
+    ordinal: int
+    role: str
+    content: str
+    model: str | None
+    error_message: str | None
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> MessageRecord:
+        return cls(
+            id=row["id"],
+            chat_id=row["chat_id"],
+            ordinal=row["ordinal"],
+            role=row["role"],
+            content=row["content"],
+            model=row["model"],
+            error_message=row["error_message"],
+            created_at=row["created_at"],
+        )
+
+
+@dataclass(frozen=True)
+class CitationRecord:
+    message_id: str
+    chunk_id: str
+    evidence_id: str
+    page_start: int | None
+    page_end: int | None
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> CitationRecord:
+        return cls(
+            message_id=row["message_id"],
+            chunk_id=row["chunk_id"],
+            evidence_id=row["evidence_id"],
+            page_start=row["page_start"],
+            page_end=row["page_end"],
+            created_at=row["created_at"],
+        )
+
+
+@dataclass(frozen=True)
+class IndexManifestRecord:
+    id: str
+    index_version: str
+    embedding_model: str
+    vector_dimension: int | None
+    collection_name: str
+    status: IndexManifestStatus
+    document_count: int
+    vector_count: int
+    error_message: str | None
+    metadata: dict[str, Any]
+    created_at: str
+    activated_at: str | None
+    retired_at: str | None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> IndexManifestRecord:
+        return cls(
+            id=row["id"],
+            index_version=row["index_version"],
+            embedding_model=row["embedding_model"],
+            vector_dimension=row["vector_dimension"],
+            collection_name=row["collection_name"],
+            status=IndexManifestStatus(row["status"]),
+            document_count=row["document_count"],
+            vector_count=row["vector_count"],
+            error_message=row["error_message"],
+            metadata=_loads_object(row["metadata_json"]),
+            created_at=row["created_at"],
+            activated_at=row["activated_at"],
+            retired_at=row["retired_at"],
+        )
