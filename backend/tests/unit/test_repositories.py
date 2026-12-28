@@ -123,6 +123,7 @@ def test_document_transition_walks_pipeline_to_ready(
     for target in (
         DocumentStatus.PARSING,
         DocumentStatus.CHUNKING,
+        DocumentStatus.AWAITING_INDEXING,
         DocumentStatus.EMBEDDING,
         DocumentStatus.INDEXING,
         DocumentStatus.READY,
@@ -326,6 +327,7 @@ def test_job_succeeded_is_terminal_and_unique_active_per_document(
     for target in (
         IngestionJobStatus.PARSING,
         IngestionJobStatus.CHUNKING,
+        IngestionJobStatus.AWAITING_INDEXING,
         IngestionJobStatus.EMBEDDING,
         IngestionJobStatus.INDEXING,
         IngestionJobStatus.SUCCEEDED,

@@ -99,6 +99,9 @@ class Settings:
     max_subquestions: int = 3
     generation_slots: int = 1
     ingestion_workers: int = 1
+    ingestion_lease_seconds: int = 120
+    ingestion_poll_interval_seconds: float = 1.0
+    ingestion_max_attempts: int = 3
     offload_observation_seconds: int = 30
     offload_cooldown_seconds: int = 120
     offload_max_layer_step: int = 2
@@ -220,6 +223,8 @@ class Settings:
             "max_subquestions",
             "generation_slots",
             "ingestion_workers",
+            "ingestion_lease_seconds",
+            "ingestion_max_attempts",
         ):
             _require_positive(field_name, getattr(self, field_name))
         for field_name in (
@@ -230,6 +235,20 @@ class Settings:
         ):
             _require_positive(field_name, getattr(self, field_name), allow_zero=True)
 
+        if (
+            isinstance(self.ingestion_poll_interval_seconds, bool)
+            or not isinstance(self.ingestion_poll_interval_seconds, (int, float))
+            or not self.ingestion_poll_interval_seconds > 0
+        ):
+            raise ConfigurationError(
+                "ingestion_poll_interval_seconds must be a number > 0, "
+                f"got {self.ingestion_poll_interval_seconds!r}"
+            )
+        object.__setattr__(
+            self,
+            "ingestion_poll_interval_seconds",
+            float(self.ingestion_poll_interval_seconds),
+        )
         if self.child_chunk_overlap >= self.child_chunk_size:
             raise ConfigurationError(
                 "child_chunk_overlap must be smaller than child_chunk_size"
@@ -389,6 +408,11 @@ class Settings:
             max_subquestions=get_int("RAG_MAX_SUBQUESTIONS", 3),
             generation_slots=get_int("RAG_GENERATION_SLOTS", 1),
             ingestion_workers=get_int("RAG_INGESTION_WORKERS", 1),
+            ingestion_lease_seconds=get_int("RAG_INGESTION_LEASE_SECONDS", 120),
+            ingestion_poll_interval_seconds=get_float(
+                "RAG_INGESTION_POLL_INTERVAL_SECONDS", 1.0
+            ),
+            ingestion_max_attempts=get_int("RAG_INGESTION_MAX_ATTEMPTS", 3),
             offload_observation_seconds=get_int("RAG_OFFLOAD_OBSERVATION_SECONDS", 30),
             offload_cooldown_seconds=get_int("RAG_OFFLOAD_COOLDOWN_SECONDS", 120),
             offload_max_layer_step=get_int("RAG_OFFLOAD_MAX_LAYER_STEP", 2),

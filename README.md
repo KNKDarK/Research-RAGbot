@@ -4,7 +4,7 @@ A **local-first, CPU-optimized desktop research assistant** for PDF, TXT, and Ma
 
 The application runs entirely on your machine by default. CPU-only operation is always supported; compatible GPUs are used automatically when available and verified. Partial CPU–GPU model offloading adapts **between inference requests**, without interrupting active answers.
 
-> **Project status:** This README defines the target v1 architecture and migration path. The original Streamlit/ChromaDB application is a prototype and remains available until the replacement reaches feature parity. **Phase 1 (backend foundation + authoritative SQLite storage, FastAPI health/readiness) is implemented under `backend/` — see `backend/README.md`.** Parsing, embeddings, Qdrant, generation, UI, and GPU adaptation are not implemented yet.
+> **Project status:** This README defines the target v1 architecture and migration path. The original Streamlit/ChromaDB application is a prototype and remains available until the replacement reaches feature parity. **Phase 1 (backend foundation + authoritative SQLite storage, FastAPI health/readiness) and Phase 2 (durable document import, TXT/Markdown/PDF parsing, parent/child chunking with a standalone ingestion worker) are implemented under `backend/` — see `backend/README.md`.** Embeddings, Qdrant, generation, UI, and GPU adaptation are not implemented yet; processed documents park at `awaiting_indexing` until the indexing phase.
 
 ---
 

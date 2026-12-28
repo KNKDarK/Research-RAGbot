@@ -189,9 +189,10 @@ class Chunk:
     ``content_hash`` is the SHA-256 hex digest of the original file
     (computed by the later ingestion phase); it is validated here so a
     chunk can never be modelled against a malformed or mixed hash.
-    Vectors and index storage are later phases and are not modelled here,
-    which also prevents accidentally mixing embedding versions: the
-    ``embedding_model``/``index_version`` pair is recorded explicitly.
+    Vectors and index storage are later phases and are not modelled here;
+    ``embedding_model``/``index_version`` stay ``None`` until the
+    embedding/indexing phase assigns them, so a pre-indexing chunk can
+    never silently claim membership of an index that does not exist yet.
     """
 
     chunk_id: str
@@ -202,8 +203,10 @@ class Chunk:
     original_filename: str
     content_hash: str
     parser_version: str
-    embedding_model: str
-    index_version: str
+    # ``None`` until the embedding/indexing phase assigns them (Phase 2
+    # chunks are parsed+stored but not yet embedded or indexed).
+    embedding_model: str | None
+    index_version: str | None
     origin: DocumentOrigin
     page_start: int | None = None
     page_end: int | None = None
@@ -217,14 +220,18 @@ class Chunk:
             "parent_id",
             "collection_id",
             "parser_version",
-            "embedding_model",
-            "index_version",
         ):
             object.__setattr__(
                 self,
                 field_name,
                 _check_non_empty(field_name, getattr(self, field_name)),
             )
+        for field_name in ("embedding_model", "index_version"):
+            value = getattr(self, field_name)
+            if value is not None:
+                object.__setattr__(
+                    self, field_name, _check_non_empty(field_name, value)
+                )
         object.__setattr__(self, "text", _check_non_empty("text", self.text))
         object.__setattr__(
             self, "original_filename", _check_filename(self.original_filename)

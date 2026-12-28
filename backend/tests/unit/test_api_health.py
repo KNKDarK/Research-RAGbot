@@ -55,7 +55,7 @@ def test_readiness_after_lifespan_reports_sqlite_only(tmp_path: Path) -> None:
         assert body["status"] == "ready"
         sqlite_dep = body["dependencies"]["sqlite"]
         assert sqlite_dep["status"] == "ready"
-        assert sqlite_dep["schema_version"] == 1
+        assert sqlite_dep["schema_version"] == 2
         assert sqlite_dep["database_name"] == "ragbot.sqlite3"
         # External providers exist as code but are NOT initialized in
         # Phase 1 and must never be reported ready.

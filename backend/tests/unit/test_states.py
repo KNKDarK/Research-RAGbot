@@ -18,7 +18,8 @@ from ragbot.storage.states import (
     [
         (DocumentStatus.QUEUED, DocumentStatus.PARSING),
         (DocumentStatus.PARSING, DocumentStatus.CHUNKING),
-        (DocumentStatus.CHUNKING, DocumentStatus.EMBEDDING),
+        (DocumentStatus.CHUNKING, DocumentStatus.AWAITING_INDEXING),
+        (DocumentStatus.AWAITING_INDEXING, DocumentStatus.EMBEDDING),
         (DocumentStatus.EMBEDDING, DocumentStatus.INDEXING),
         (DocumentStatus.INDEXING, DocumentStatus.READY),
         (DocumentStatus.PARSING, DocumentStatus.FAILED),
@@ -37,6 +38,8 @@ def test_valid_document_transitions(
     [
         (DocumentStatus.QUEUED, DocumentStatus.READY),  # row exists != ready
         (DocumentStatus.QUEUED, DocumentStatus.CHUNKING),  # cannot skip parsing
+        (DocumentStatus.AWAITING_INDEXING, DocumentStatus.READY),  # not indexed yet
+        (DocumentStatus.CHUNKING, DocumentStatus.EMBEDDING),  # must park first
         (DocumentStatus.PARSING, DocumentStatus.READY),
         (DocumentStatus.READY, DocumentStatus.PARSING),
         (DocumentStatus.READY, DocumentStatus.FAILED),
@@ -55,6 +58,8 @@ def test_invalid_document_transitions(
     ("current", "target"),
     [
         (IngestionJobStatus.QUEUED, IngestionJobStatus.PARSING),
+        (IngestionJobStatus.CHUNKING, IngestionJobStatus.AWAITING_INDEXING),
+        (IngestionJobStatus.AWAITING_INDEXING, IngestionJobStatus.EMBEDDING),
         (IngestionJobStatus.INDEXING, IngestionJobStatus.SUCCEEDED),
         (IngestionJobStatus.CHUNKING, IngestionJobStatus.FAILED),
         (IngestionJobStatus.PARSING, IngestionJobStatus.CANCELLED),

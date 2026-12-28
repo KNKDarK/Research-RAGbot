@@ -201,3 +201,34 @@ def test_unsafe_or_contradictory_storage_config_rejected(
 ) -> None:
     with pytest.raises(ConfigurationError, match=match):
         Settings.from_env(env)
+
+
+def test_worker_settings_defaults_and_env_overrides() -> None:
+    defaults = Settings.from_env({})
+    assert defaults.ingestion_lease_seconds == 120
+    assert defaults.ingestion_poll_interval_seconds == 1.0
+    assert defaults.ingestion_max_attempts == 3
+    overridden = Settings.from_env(
+        {
+            "RAG_INGESTION_LEASE_SECONDS": "30",
+            "RAG_INGESTION_POLL_INTERVAL_SECONDS": "0.25",
+            "RAG_INGESTION_MAX_ATTEMPTS": "5",
+        }
+    )
+    assert overridden.ingestion_lease_seconds == 30
+    assert overridden.ingestion_poll_interval_seconds == 0.25
+    assert overridden.ingestion_max_attempts == 5
+
+
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({"RAG_INGESTION_LEASE_SECONDS": "0"}, "ingestion_lease_seconds"),
+        ({"RAG_INGESTION_MAX_ATTEMPTS": "-1"}, "ingestion_max_attempts"),
+        ({"RAG_INGESTION_POLL_INTERVAL_SECONDS": "0"}, "ingestion_poll_interval"),
+        ({"RAG_INGESTION_POLL_INTERVAL_SECONDS": "soon"}, "RAG_INGESTION_POLL"),
+    ],
+)
+def test_invalid_worker_settings_rejected(env: dict[str, str], match: str) -> None:
+    with pytest.raises(ConfigurationError, match=match):
+        Settings.from_env(env)

@@ -40,6 +40,11 @@ class Migration:
     version: int
     name: str
     sql: str
+    # Table-rebuild migrations need FK enforcement off (set before
+    # BEGIN, since the pragma is a no-op inside a transaction) plus
+    # legacy_alter_table so child FK definitions keep referencing the
+    # table *name* while the parent is renamed aside and recreated.
+    requires_foreign_keys_off: bool = False
 
 
 _PAGE_RANGE_CHECK = (
@@ -208,8 +213,124 @@ CREATE INDEX idx_jobs_document_status ON ingestion_jobs(document_id, status);
 CREATE INDEX idx_messages_chat ON messages(chat_id, ordinal);
 """
 
+_AWAITING_INDEXING_SCHEMA = f"""
+ALTER TABLE documents RENAME TO documents_v1_backup;
+CREATE TABLE documents (
+    id TEXT PRIMARY KEY,
+    collection_id TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    content_hash TEXT NOT NULL UNIQUE,
+    storage_path TEXT,
+    origin TEXT NOT NULL CHECK (origin IN ('preloaded', 'uploaded')),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN
+        ('queued', 'parsing', 'chunking', 'awaiting_indexing',
+         'embedding', 'indexing', 'ready', 'failed')),
+    parser_version TEXT,
+    chunker_version TEXT,
+    embedding_model TEXT,
+    index_version TEXT,
+    page_count INTEGER CHECK (page_count IS NULL OR page_count >= 0),
+    error_message TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+INSERT INTO documents (id, collection_id, original_filename, content_hash,
+    storage_path, origin, status, parser_version, chunker_version,
+    embedding_model, index_version, page_count, error_message,
+    created_at, updated_at)
+SELECT id, collection_id, original_filename, content_hash, storage_path,
+    origin, status, parser_version, chunker_version, embedding_model,
+    index_version, page_count, error_message, created_at, updated_at
+FROM documents_v1_backup;
+DROP TABLE documents_v1_backup;
+
+ALTER TABLE chunks RENAME TO chunks_v1_backup;
+CREATE TABLE chunks (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    parent_id TEXT REFERENCES parent_sections(id) ON DELETE CASCADE,
+    collection_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    "text" TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    section_title TEXT,
+    page_start INTEGER,
+    page_end INTEGER,
+    parser_version TEXT NOT NULL,
+    chunker_version TEXT NOT NULL,
+    embedding_model TEXT,
+    index_version TEXT,
+    origin TEXT NOT NULL CHECK (origin IN ('preloaded', 'uploaded')),
+    bbox_x0 REAL,
+    bbox_y0 REAL,
+    bbox_x1 REAL,
+    bbox_y1 REAL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    CHECK ((bbox_x0 IS NULL) = (bbox_y0 IS NULL)
+        AND (bbox_x0 IS NULL) = (bbox_x1 IS NULL)
+        AND (bbox_x0 IS NULL) = (bbox_y1 IS NULL)),
+    CHECK (bbox_x0 IS NULL OR (bbox_x0 <= bbox_x1 AND bbox_y0 <= bbox_y1)),
+    {_PAGE_RANGE_CHECK},
+    UNIQUE (document_id, ordinal)
+);
+INSERT INTO chunks (id, document_id, parent_id, collection_id, ordinal,
+    "text", original_filename, content_hash, section_title, page_start,
+    page_end, parser_version, chunker_version, embedding_model,
+    index_version, origin, bbox_x0, bbox_y0, bbox_x1, bbox_y1, created_at)
+SELECT id, document_id, parent_id, collection_id, ordinal, "text",
+    original_filename, content_hash, section_title, page_start, page_end,
+    parser_version, chunker_version, embedding_model, index_version,
+    origin, bbox_x0, bbox_y0, bbox_x1, bbox_y1, created_at
+FROM chunks_v1_backup;
+DROP TABLE chunks_v1_backup;
+
+ALTER TABLE ingestion_jobs RENAME TO ingestion_jobs_v1_backup;
+CREATE TABLE ingestion_jobs (
+    id TEXT PRIMARY KEY,
+    document_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('ingest', 'reindex')),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN
+        ('queued', 'parsing', 'chunking', 'awaiting_indexing', 'embedding',
+         'indexing', 'succeeded', 'failed', 'cancelled')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    error_message TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{{}}',
+    started_at TEXT,
+    finished_at TEXT,
+    leased_by TEXT,
+    lease_expires_at TEXT,
+    heartbeat_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+INSERT INTO ingestion_jobs (id, document_id, kind, status, attempts,
+    error_message, metadata_json, started_at, finished_at,
+    created_at, updated_at)
+SELECT id, document_id, kind, status, attempts, error_message,
+    metadata_json, started_at, finished_at, created_at, updated_at
+FROM ingestion_jobs_v1_backup;
+DROP TABLE ingestion_jobs_v1_backup;
+
+CREATE INDEX idx_documents_collection_status ON documents(collection_id, status);
+CREATE INDEX idx_chunks_document ON chunks(document_id);
+CREATE INDEX idx_chunks_parent ON chunks(parent_id);
+CREATE INDEX idx_jobs_document_status ON ingestion_jobs(document_id, status);
+CREATE UNIQUE INDEX uq_jobs_one_active_per_document
+    ON ingestion_jobs(document_id)
+    WHERE document_id IS NOT NULL
+      AND status IN ('queued', 'parsing', 'chunking', 'awaiting_indexing',
+                     'embedding', 'indexing');
+"""
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(version=1, name="initial_schema", sql=_INITIAL_SCHEMA),
+    Migration(
+        version=2,
+        name="awaiting_indexing_and_job_leases",
+        sql=_AWAITING_INDEXING_SCHEMA,
+        requires_foreign_keys_off=True,
+    ),
 )
 
 
@@ -278,6 +399,11 @@ def apply_migrations(
             f"({migration.version}, '{migration.name}');\n"
             "COMMIT;"
         )
+        if migration.requires_foreign_keys_off:
+            # Must precede BEGIN: foreign_keys is a no-op inside a
+            # transaction. Restored in `finally` on both paths.
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("PRAGMA legacy_alter_table = ON")
         try:
             conn.executescript(script)
         except sqlite3.Error as exc:
@@ -288,4 +414,15 @@ def apply_migrations(
             raise MigrationError(
                 f"migration {migration.version} ({migration.name}) failed: {exc}"
             ) from exc
+        finally:
+            if migration.requires_foreign_keys_off:
+                conn.execute("PRAGMA legacy_alter_table = OFF")
+                conn.execute("PRAGMA foreign_keys = ON")
+        if migration.requires_foreign_keys_off:
+            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise MigrationError(
+                    f"migration {migration.version} ({migration.name}) left "
+                    f"{len(violations)} foreign-key violation(s): {violations[:3]}"
+                )
     return current_schema_version(conn)

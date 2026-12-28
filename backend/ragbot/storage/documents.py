@@ -18,9 +18,11 @@ from typing import Any
 
 from ragbot.documents import Chunk, DocumentOrigin, ParentSection
 from ragbot.storage.database import Database, utc_now_iso
+from ragbot.storage.jobs import _insert_job_row
 from ragbot.storage.records import (
     ChunkRecord,
     DocumentRecord,
+    IngestionJobRecord,
     PaperMetadataRecord,
     ParentSectionRecord,
 )
@@ -76,26 +78,25 @@ class DocumentRepository:
         page_count: int | None = None,
     ) -> DocumentRecord:
         """Insert a new document in ``queued`` state (only possible start)."""
-        with self._database.connection() as conn:
-            with self._database.transaction(conn):
-                self._insert_document(
-                    conn,
-                    document_id=document_id,
-                    collection_id=collection_id,
-                    original_filename=original_filename,
-                    content_hash=content_hash,
-                    origin=origin,
-                    storage_path=storage_path,
-                    parser_version=parser_version,
-                    chunker_version=chunker_version,
-                    embedding_model=embedding_model,
-                    index_version=index_version,
-                    page_count=page_count,
-                )
+        with self._database.connection() as conn, self._database.transaction(conn):
+            self._insert_document(
+                conn,
+                document_id=document_id,
+                collection_id=collection_id,
+                original_filename=original_filename,
+                content_hash=content_hash,
+                origin=origin,
+                storage_path=storage_path,
+                parser_version=parser_version,
+                chunker_version=chunker_version,
+                embedding_model=embedding_model,
+                index_version=index_version,
+                page_count=page_count,
+            )
             row = conn.execute(
                 "SELECT * FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
-        return DocumentRecord.from_row(row)
+            return DocumentRecord.from_row(row)
 
     def get_document(self, document_id: str) -> DocumentRecord | None:
         with self._database.connection() as conn:
@@ -103,6 +104,77 @@ class DocumentRepository:
                 "SELECT * FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
         return DocumentRecord.from_row(row) if row is not None else None
+
+    def get_by_content_hash(self, content_hash: str) -> DocumentRecord | None:
+        """Exact-duplicate lookup: content hash is unique across documents."""
+        with self._database.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM documents WHERE content_hash = ?",
+                (_normalise_hash(content_hash),),
+            ).fetchone()
+        return DocumentRecord.from_row(row) if row is not None else None
+
+    def create_document_and_job(
+        self,
+        *,
+        document_id: str,
+        collection_id: str,
+        original_filename: str,
+        content_hash: str,
+        origin: DocumentOrigin | str,
+        job_id: str,
+        job_kind: str = "ingest",
+        job_metadata: Mapping[str, Any] | None = None,
+        storage_path: str | None = None,
+        parser_version: str | None = None,
+        chunker_version: str | None = None,
+        embedding_model: str | None = None,
+        index_version: str | None = None,
+        page_count: int | None = None,
+    ) -> tuple[DocumentRecord, IngestionJobRecord]:
+        """Insert document + its first ingestion job in ONE transaction.
+
+        An import that crashes between the two inserts would otherwise
+        leave either an orphan queued document with no job or a job
+        pointing nowhere; this is the atomic unit import uses.
+        """
+        if job_kind not in {"ingest", "reindex"}:
+            raise ValueError(
+                f"job_kind must be 'ingest' or 'reindex', got {job_kind!r}"
+            )
+        now = utc_now_iso()
+        with self._database.connection() as conn, self._database.transaction(conn):
+            self._insert_document(
+                conn,
+                document_id=document_id,
+                collection_id=collection_id,
+                original_filename=original_filename,
+                content_hash=content_hash,
+                origin=origin,
+                storage_path=storage_path,
+                parser_version=parser_version,
+                chunker_version=chunker_version,
+                embedding_model=embedding_model,
+                index_version=index_version,
+                page_count=page_count,
+            )
+            _insert_job_row(
+                conn,
+                job_id=job_id,
+                kind=job_kind,
+                document_id=document_id,
+                metadata=job_metadata,
+                now=now,
+            )
+            document_row = conn.execute(
+                "SELECT * FROM documents WHERE id = ?", (document_id,)
+            ).fetchone()
+            job_row = conn.execute(
+                "SELECT * FROM ingestion_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return DocumentRecord.from_row(document_row), IngestionJobRecord.from_row(
+                job_row
+            )
 
     def list_documents(
         self,
@@ -138,43 +210,42 @@ class DocumentRepository:
     ) -> DocumentRecord:
         """Move a document along the state machine; failures must say why."""
         target_status = DocumentStatus(target)
-        with self._database.connection() as conn:
-            with self._database.transaction(conn):
-                row = conn.execute(
-                    "SELECT status FROM documents WHERE id = ?", (document_id,)
-                ).fetchone()
-                if row is None:
-                    raise LookupError(f"document {document_id!r} not found")
-                current = DocumentStatus(row["status"])
-                validate_document_transition(current, target_status)
-                if target_status is DocumentStatus.FAILED and not (
-                    error_message and error_message.strip()
-                ):
-                    raise ValueError(
-                        "transitioning a document to failed requires error_message"
-                    )
-                new_error = (
-                    error_message.strip()
-                    if target_status is DocumentStatus.FAILED and error_message
-                    else None
+        with self._database.connection() as conn, self._database.transaction(conn):
+            row = conn.execute(
+                "SELECT status FROM documents WHERE id = ?", (document_id,)
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"document {document_id!r} not found")
+            current = DocumentStatus(row["status"])
+            validate_document_transition(current, target_status)
+            if target_status is DocumentStatus.FAILED and not (
+                error_message and error_message.strip()
+            ):
+                raise ValueError(
+                    "transitioning a document to failed requires error_message"
                 )
-                cursor = conn.execute(
-                    "UPDATE documents SET status = ?, error_message = ?, "
-                    "updated_at = ? WHERE id = ? AND status = ?",
-                    (
-                        target_status.value,
-                        new_error,
-                        utc_now_iso(),
-                        document_id,
-                        current.value,
-                    ),
-                )
-                if cursor.rowcount != 1:
-                    raise InvalidStateTransitionRace(document_id, current)
+            new_error = (
+                error_message.strip()
+                if target_status is DocumentStatus.FAILED and error_message
+                else None
+            )
+            cursor = conn.execute(
+                "UPDATE documents SET status = ?, error_message = ?, "
+                "updated_at = ? WHERE id = ? AND status = ?",
+                (
+                    target_status.value,
+                    new_error,
+                    utc_now_iso(),
+                    document_id,
+                    current.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise InvalidStateTransitionRace(document_id, current)
             updated = conn.execute(
                 "SELECT * FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
-        return DocumentRecord.from_row(updated)
+            return DocumentRecord.from_row(updated)
 
     # -- paper metadata ------------------------------------------------------
 
@@ -190,33 +261,32 @@ class DocumentRepository:
         abstract: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> PaperMetadataRecord:
-        with self._database.connection() as conn:
-            with self._database.transaction(conn):
-                conn.execute(
-                    "INSERT INTO paper_metadata (document_id, title, authors_json, "
-                    "year, doi, venue, abstract, metadata_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(document_id) DO UPDATE SET "
-                    "title = excluded.title, authors_json = excluded.authors_json, "
-                    "year = excluded.year, doi = excluded.doi, "
-                    "venue = excluded.venue, abstract = excluded.abstract, "
-                    "metadata_json = excluded.metadata_json",
-                    (
-                        document_id,
-                        title,
-                        json.dumps(list(authors)),
-                        year,
-                        doi,
-                        venue,
-                        abstract,
-                        json.dumps(dict(metadata or {})),
-                    ),
-                )
+        with self._database.connection() as conn, self._database.transaction(conn):
+            conn.execute(
+                "INSERT INTO paper_metadata (document_id, title, authors_json, "
+                "year, doi, venue, abstract, metadata_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(document_id) DO UPDATE SET "
+                "title = excluded.title, authors_json = excluded.authors_json, "
+                "year = excluded.year, doi = excluded.doi, "
+                "venue = excluded.venue, abstract = excluded.abstract, "
+                "metadata_json = excluded.metadata_json",
+                (
+                    document_id,
+                    title,
+                    json.dumps(list(authors)),
+                    year,
+                    doi,
+                    venue,
+                    abstract,
+                    json.dumps(dict(metadata or {})),
+                ),
+            )
             row = conn.execute(
                 "SELECT * FROM paper_metadata WHERE document_id = ?",
                 (document_id,),
             ).fetchone()
-        return PaperMetadataRecord.from_row(row)
+            return PaperMetadataRecord.from_row(row)
 
     def get_paper_metadata(self, document_id: str) -> PaperMetadataRecord | None:
         with self._database.connection() as conn:
@@ -231,26 +301,24 @@ class DocumentRepository:
     def create_parent_section(
         self, parent: ParentSection, *, ordinal: int
     ) -> ParentSectionRecord:
-        with self._database.connection() as conn:
-            with self._database.transaction(conn):
-                self._insert_parent(conn, parent, ordinal)
+        with self._database.connection() as conn, self._database.transaction(conn):
+            self._insert_parent(conn, parent, ordinal)
             row = conn.execute(
                 "SELECT * FROM parent_sections WHERE id = ?", (parent.parent_id,)
             ).fetchone()
-        return ParentSectionRecord.from_row(row)
+            return ParentSectionRecord.from_row(row)
 
     def create_chunk(
         self, chunk: Chunk, *, ordinal: int, chunker_version: str
     ) -> ChunkRecord:
-        with self._database.connection() as conn:
-            with self._database.transaction(conn):
-                self._insert_chunk(
-                    conn, chunk, ordinal=ordinal, chunker_version=chunker_version
-                )
+        with self._database.connection() as conn, self._database.transaction(conn):
+            self._insert_chunk(
+                conn, chunk, ordinal=ordinal, chunker_version=chunker_version
+            )
             row = conn.execute(
                 "SELECT * FROM chunks WHERE id = ?", (chunk.chunk_id,)
             ).fetchone()
-        return ChunkRecord.from_row(row)
+            return ChunkRecord.from_row(row)
 
     def create_document_with_content(
         self,
@@ -300,32 +368,120 @@ class DocumentRepository:
                     f"parent {parent.parent_id!r} belongs to document "
                     f"{parent.document_id!r}, not {document_id!r}"
                 )
-        with self._database.connection() as conn:
-            with self._database.transaction(conn):
-                self._insert_document(
-                    conn,
-                    document_id=document_id,
-                    collection_id=collection_id,
-                    original_filename=original_filename,
-                    content_hash=digest,
-                    origin=origin,
-                    storage_path=storage_path,
-                    parser_version=parser_version,
-                    chunker_version=chunker_version,
-                    embedding_model=embedding_model,
-                    index_version=index_version,
-                    page_count=page_count,
+        with self._database.connection() as conn, self._database.transaction(conn):
+            self._insert_document(
+                conn,
+                document_id=document_id,
+                collection_id=collection_id,
+                original_filename=original_filename,
+                content_hash=digest,
+                origin=origin,
+                storage_path=storage_path,
+                parser_version=parser_version,
+                chunker_version=chunker_version,
+                embedding_model=embedding_model,
+                index_version=index_version,
+                page_count=page_count,
+            )
+            for ordinal, parent in enumerate(parents):
+                self._insert_parent(conn, parent, ordinal)
+            for ordinal, chunk in enumerate(chunks):
+                self._insert_chunk(
+                    conn, chunk, ordinal=ordinal, chunker_version=chunker_version
                 )
-                for ordinal, parent in enumerate(parents):
-                    self._insert_parent(conn, parent, ordinal)
-                for ordinal, chunk in enumerate(chunks):
-                    self._insert_chunk(
-                        conn, chunk, ordinal=ordinal, chunker_version=chunker_version
-                    )
             row = conn.execute(
                 "SELECT * FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
-        return DocumentRecord.from_row(row)
+            return DocumentRecord.from_row(row)
+
+    # -- content replacement + listing (Phase 2 worker) ------------------------
+
+    def replace_document_content(
+        self,
+        document_id: str,
+        *,
+        parents: Sequence[ParentSection],
+        chunks: Sequence[Chunk],
+        chunker_version: str,
+        parser_version: str | None = None,
+        page_count: int | None = None,
+    ) -> tuple[int, int]:
+        """Atomically replace a document's parents/chunks; returns counts.
+
+        Deleting parents cascades to their chunks, then the new set is
+        inserted — all in one transaction, so a crash mid-write leaves
+        either the old content or the new content, never a mixture.
+        This is what makes worker retries idempotent (deterministic
+        IDs from the chunker make re-runs converge to the same rows).
+        """
+        for parent in parents:
+            if parent.document_id != document_id:
+                raise ValueError(
+                    f"parent {parent.parent_id!r} does not belong to {document_id!r}"
+                )
+        for chunk in chunks:
+            if chunk.document_id != document_id:
+                raise ValueError(
+                    f"chunk {chunk.chunk_id!r} does not belong to {document_id!r}"
+                )
+        with self._database.connection() as conn, self._database.transaction(conn):
+            conn.execute(
+                "DELETE FROM parent_sections WHERE document_id = ?",
+                (document_id,),
+            )
+            # Chunks without a parent are not covered by the cascade.
+            conn.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
+            for ordinal, parent in enumerate(parents):
+                self._insert_parent(conn, parent, ordinal)
+            for ordinal, chunk in enumerate(chunks):
+                self._insert_chunk(
+                    conn, chunk, ordinal=ordinal, chunker_version=chunker_version
+                )
+            cursor = conn.execute(
+                "UPDATE documents SET parser_version = COALESCE(?, parser_version), "
+                "chunker_version = ?, page_count = COALESCE(?, page_count), "
+                "updated_at = ? WHERE id = ?",
+                (
+                    parser_version,
+                    chunker_version,
+                    page_count,
+                    utc_now_iso(),
+                    document_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise LookupError(f"document {document_id!r} not found")
+        return len(parents), len(chunks)
+
+    def list_parent_sections(self, document_id: str) -> list[ParentSectionRecord]:
+        with self._database.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM parent_sections WHERE document_id = ? ORDER BY ordinal",
+                (document_id,),
+            ).fetchall()
+        return [ParentSectionRecord.from_row(row) for row in rows]
+
+    def list_chunks(self, document_id: str, *, limit: int = 10000) -> list[ChunkRecord]:
+        if limit <= 0:
+            raise ValueError("limit must be > 0")
+        with self._database.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM chunks WHERE document_id = ? ORDER BY ordinal LIMIT ?",
+                (document_id, limit),
+            ).fetchall()
+        return [ChunkRecord.from_row(row) for row in rows]
+
+    def content_counts(self, document_id: str) -> tuple[int, int]:
+        """Measured (parent_count, chunk_count) for status reporting."""
+        with self._database.connection() as conn:
+            parents = conn.execute(
+                "SELECT COUNT(*) FROM parent_sections WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()[0]
+            chunks = conn.execute(
+                "SELECT COUNT(*) FROM chunks WHERE document_id = ?", (document_id,)
+            ).fetchone()[0]
+        return int(parents), int(chunks)
 
     # -- internals ------------------------------------------------------------
 

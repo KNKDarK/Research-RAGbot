@@ -1,9 +1,16 @@
 """Document and ingestion-job state machines.
 
-Document states follow the README ingestion pipeline
-(``queued → parsing → chunking → embedding → indexing → ready``, with
-``failed`` reachable from any active state). Job states mirror the
-document pipeline plus terminal ``succeeded``/``cancelled`` outcomes.
+Document states follow the README ingestion pipeline with an explicit
+Phase 2 pause:
+``queued → parsing → chunking → awaiting_indexing → embedding →
+indexing → ready``, with ``failed`` reachable from any active state.
+``awaiting_indexing`` means parsing/chunking are durably complete but
+embeddings/indexing (later phases) have not happened — such a document
+is **not** searchable and must never be reported ready. Job states
+mirror the document pipeline plus terminal ``succeeded``/``cancelled``
+outcomes; a Phase 2 job finishes its work by parking in
+``awaiting_indexing`` (lease released) until the indexing phase resumes
+it at ``embedding``.
 
 Rules encoded here (and only here):
 
@@ -43,6 +50,7 @@ class DocumentStatus(StrEnum):
     QUEUED = "queued"
     PARSING = "parsing"
     CHUNKING = "chunking"
+    AWAITING_INDEXING = "awaiting_indexing"
     EMBEDDING = "embedding"
     INDEXING = "indexing"
     READY = "ready"
@@ -53,6 +61,7 @@ class IngestionJobStatus(StrEnum):
     QUEUED = "queued"
     PARSING = "parsing"
     CHUNKING = "chunking"
+    AWAITING_INDEXING = "awaiting_indexing"
     EMBEDDING = "embedding"
     INDEXING = "indexing"
     SUCCEEDED = "succeeded"
@@ -64,6 +73,9 @@ DOCUMENT_TRANSITIONS: dict[DocumentStatus, frozenset[DocumentStatus]] = {
     DocumentStatus.QUEUED: frozenset({DocumentStatus.PARSING, DocumentStatus.FAILED}),
     DocumentStatus.PARSING: frozenset({DocumentStatus.CHUNKING, DocumentStatus.FAILED}),
     DocumentStatus.CHUNKING: frozenset(
+        {DocumentStatus.AWAITING_INDEXING, DocumentStatus.FAILED}
+    ),
+    DocumentStatus.AWAITING_INDEXING: frozenset(
         {DocumentStatus.EMBEDDING, DocumentStatus.FAILED}
     ),
     DocumentStatus.EMBEDDING: frozenset(
@@ -92,6 +104,13 @@ JOB_TRANSITIONS: dict[IngestionJobStatus, frozenset[IngestionJobStatus]] = {
         }
     ),
     IngestionJobStatus.CHUNKING: frozenset(
+        {
+            IngestionJobStatus.AWAITING_INDEXING,
+            IngestionJobStatus.FAILED,
+            IngestionJobStatus.CANCELLED,
+        }
+    ),
+    IngestionJobStatus.AWAITING_INDEXING: frozenset(
         {
             IngestionJobStatus.EMBEDDING,
             IngestionJobStatus.FAILED,

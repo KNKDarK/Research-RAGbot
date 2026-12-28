@@ -10,6 +10,11 @@ here — future API route functions depend on repositories only.
 """
 
 from ragbot.storage.database import Database
+from ragbot.storage.files import (
+    ContentAddressedFileStore,
+    StagedFile,
+    StoredFile,
+)
 from ragbot.storage.migrations import apply_migrations, current_schema_version
 from ragbot.storage.records import (
     ChatRecord,
@@ -39,6 +44,7 @@ __all__ = [
     "ChatRepository",
     "ChunkRecord",
     "CitationRecord",
+    "ContentAddressedFileStore",
     "Database",
     "DocumentRecord",
     "DocumentRepository",
@@ -54,6 +60,8 @@ __all__ = [
     "PaperMetadataRecord",
     "ParentSectionRecord",
     "SettingsRepository",
+    "StagedFile",
+    "StoredFile",
     "apply_migrations",
     "current_schema_version",
     "validate_document_transition",

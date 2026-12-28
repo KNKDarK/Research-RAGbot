@@ -157,8 +157,8 @@ class ChunkRecord:
     page_end: int | None
     parser_version: str
     chunker_version: str
-    embedding_model: str
-    index_version: str
+    embedding_model: str | None
+    index_version: str | None
     origin: DocumentOrigin
     bbox_x0: float | None
     bbox_y0: float | None
@@ -210,6 +210,9 @@ class IngestionJobRecord:
     metadata: dict[str, Any]
     started_at: str | None
     finished_at: str | None
+    leased_by: str | None
+    lease_expires_at: str | None
+    heartbeat_at: str | None
     created_at: str
     updated_at: str
 
@@ -225,6 +228,9 @@ class IngestionJobRecord:
             metadata=_loads_object(row["metadata_json"]),
             started_at=row["started_at"],
             finished_at=row["finished_at"],
+            leased_by=row["leased_by"],
+            lease_expires_at=row["lease_expires_at"],
+            heartbeat_at=row["heartbeat_at"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
