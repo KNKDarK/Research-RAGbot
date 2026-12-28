@@ -275,6 +275,54 @@ class IngestionJobRepository:
             ).fetchone()
         return IngestionJobRecord.from_row(claimed) if claimed is not None else None
 
+    def claim_next_indexing_job(
+        self,
+        *,
+        worker_id: str,
+        lease_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> IngestionJobRecord | None:
+        """Atomically lease the oldest claimable ``awaiting_indexing`` job.
+
+        Phase 3 resume point: the *same* ingest job parked by the
+        parsing worker is claimed here (status stays
+        ``awaiting_indexing`` until the worker transitions it to
+        ``embedding`` under this lease). Transactionally excluded from
+        the parsing claim, so two workers can never index the same
+        document concurrently.
+        """
+        if not worker_id.strip():
+            raise ValueError("worker_id must be a non-empty string")
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be > 0")
+        moment = now or datetime.now(UTC)
+        now_iso = _iso_z(moment)
+        expires_iso = _iso_z(moment + timedelta(seconds=lease_seconds))
+        with self._database.connection() as conn, self._database.transaction(conn):
+            row = conn.execute(
+                "SELECT * FROM ingestion_jobs WHERE status = 'awaiting_indexing' "
+                "AND (leased_by IS NULL OR lease_expires_at IS NULL "
+                "OR lease_expires_at <= ?) "
+                "ORDER BY created_at, id LIMIT 1",
+                (now_iso,),
+            ).fetchone()
+            if row is None:
+                return None
+            cursor = conn.execute(
+                "UPDATE ingestion_jobs SET leased_by = ?, "
+                "lease_expires_at = ?, heartbeat_at = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'awaiting_indexing' "
+                "AND (leased_by IS NULL OR lease_expires_at IS NULL "
+                "OR lease_expires_at <= ?)",
+                (worker_id, expires_iso, now_iso, now_iso, row["id"], now_iso),
+            )
+            if cursor.rowcount != 1:
+                return None
+            claimed = conn.execute(
+                "SELECT * FROM ingestion_jobs WHERE id = ?", (row["id"],)
+            ).fetchone()
+        return IngestionJobRecord.from_row(claimed) if claimed is not None else None
+
     def heartbeat_job(
         self,
         job_id: str,
@@ -295,7 +343,7 @@ class IngestionJobRepository:
                 "heartbeat_at = ?, updated_at = ? "
                 "WHERE id = ? AND leased_by = ? "
                 "AND status IN ('queued', 'parsing', 'chunking', "
-                "'embedding', 'indexing')",
+                "'awaiting_indexing', 'embedding', 'indexing')",
                 (expires_iso, now_iso, now_iso, job_id, worker_id),
             )
             return cursor.rowcount == 1

@@ -79,6 +79,96 @@ class IndexManifestRepository:
             ).fetchone()
         return IndexManifestRecord.from_row(row) if row is not None else None
 
+    def list_manifests(
+        self,
+        *,
+        status: IndexManifestStatus | str | None = None,
+        limit: int = 100,
+    ) -> list[IndexManifestRecord]:
+        if limit <= 0:
+            raise ValueError("limit must be > 0")
+        with self._database.connection() as conn:
+            if status is None:
+                rows = conn.execute(
+                    "SELECT * FROM index_manifests ORDER BY created_at, id LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM index_manifests WHERE status = ? "
+                    "ORDER BY created_at, id LIMIT ?",
+                    (str(IndexManifestStatus(status).value), limit),
+                ).fetchall()
+        return [IndexManifestRecord.from_row(row) for row in rows]
+
+    def update_counts(
+        self,
+        manifest_id: str,
+        *,
+        document_count: int,
+        vector_count: int,
+    ) -> IndexManifestRecord:
+        """Record validated document/vector counts for a manifest."""
+        if document_count < 0 or vector_count < 0:
+            raise ValueError("counts must be >= 0")
+        with self._database.connection() as conn, self._database.transaction(conn):
+            cursor = conn.execute(
+                "UPDATE index_manifests SET document_count = ?, vector_count = ? "
+                "WHERE id = ?",
+                (document_count, vector_count, manifest_id),
+            )
+            if cursor.rowcount != 1:
+                raise LookupError(f"index manifest {manifest_id!r} not found")
+            row = conn.execute(
+                "SELECT * FROM index_manifests WHERE id = ?", (manifest_id,)
+            ).fetchone()
+            return IndexManifestRecord.from_row(row)
+
+    def set_metadata(
+        self, manifest_id: str, metadata: Mapping[str, Any]
+    ) -> IndexManifestRecord:
+        """Replace a manifest's metadata JSON (fingerprint/validation info)."""
+        encoded = json.dumps(dict(metadata))
+        with self._database.connection() as conn, self._database.transaction(conn):
+            cursor = conn.execute(
+                "UPDATE index_manifests SET metadata_json = ? WHERE id = ?",
+                (encoded, manifest_id),
+            )
+            if cursor.rowcount != 1:
+                raise LookupError(f"index manifest {manifest_id!r} not found")
+            row = conn.execute(
+                "SELECT * FROM index_manifests WHERE id = ?", (manifest_id,)
+            ).fetchone()
+        return IndexManifestRecord.from_row(row)
+
+    def reopen_building(self, manifest_id: str) -> IndexManifestRecord:
+        """Return a failed build to ``building`` so a rebuild can resume it.
+
+        Rebuilds are idempotent (deterministic point ids, same staging
+        collection), so resuming a failed build converges instead of
+        needing manual cleanup. Only ``failed -> building`` is allowed.
+        """
+        with self._database.connection() as conn, self._database.transaction(conn):
+            row = conn.execute(
+                "SELECT status FROM index_manifests WHERE id = ?", (manifest_id,)
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"index manifest {manifest_id!r} not found")
+            if IndexManifestStatus(row["status"]) is not IndexManifestStatus.FAILED:
+                raise ValueError(
+                    "only a failed manifest can be reopened for rebuild resume "
+                    f"(manifest {manifest_id!r} is {row['status']!r})"
+                )
+            conn.execute(
+                "UPDATE index_manifests SET status = 'building', "
+                "error_message = NULL WHERE id = ?",
+                (manifest_id,),
+            )
+            updated = conn.execute(
+                "SELECT * FROM index_manifests WHERE id = ?", (manifest_id,)
+            ).fetchone()
+        return IndexManifestRecord.from_row(updated)
+
     def get_active(self) -> IndexManifestRecord | None:
         with self._database.connection() as conn:
             row = conn.execute(

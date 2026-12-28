@@ -1,14 +1,16 @@
 """API foundation tests: health, readiness, lifespan, error envelope.
 
 All tests run with temporary directories/databases and no Ollama,
-Qdrant, or GPU present — external services must be reported as
-``not_initialized``, never as ready.
+Qdrant, or GPU present — external services must be reported honestly
+(``not_initialized`` before lifespan, ``unavailable`` when probed and
+unreachable), never as ready from configuration alone.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
@@ -45,7 +47,16 @@ def test_readiness_before_initialization_reports_uninitialized(
     assert not (tmp_path / "appdata").exists()
 
 
-def test_readiness_after_lifespan_reports_sqlite_only(tmp_path: Path) -> None:
+def test_readiness_after_lifespan_reports_sqlite_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Phase 3: readiness now *probes* Ollama/Qdrant live instead of
+    # reporting not_initialized. Patch the probes so the test is
+    # independent of whatever happens to run on the test machine.
+    import ragbot.api.health as health_module
+
+    monkeypatch.setattr(health_module, "_ollama_available", lambda settings: False)
+    monkeypatch.setattr(health_module, "_qdrant_available", lambda settings: False)
     settings = _settings(tmp_path)
     app = create_app(settings)
     with TestClient(app) as client:
@@ -57,10 +68,13 @@ def test_readiness_after_lifespan_reports_sqlite_only(tmp_path: Path) -> None:
         assert sqlite_dep["status"] == "ready"
         assert sqlite_dep["schema_version"] == 2
         assert sqlite_dep["database_name"] == "ragbot.sqlite3"
-        # External providers exist as code but are NOT initialized in
-        # Phase 1 and must never be reported ready.
-        assert body["dependencies"]["ollama"]["status"] == "not_initialized"
-        assert body["dependencies"]["qdrant"]["status"] == "not_initialized"
+        # Probed, unreachable here: reported honestly as unavailable,
+        # never as ready from configuration alone. Overall readiness
+        # stays SQLite-based so imports/status keep working.
+        assert body["dependencies"]["ollama"]["status"] == "unavailable"
+        assert body["dependencies"]["qdrant"]["status"] == "unavailable"
+        # No index has been activated in this fresh database yet.
+        assert body["dependencies"]["index"]["status"] == "not_initialized"
         assert client.get("/api/v1/health").json() == {"status": "ok"}
         # Lifespan created the real layout inside the temp app-data dir.
         assert settings.resolved_database_path.is_file()

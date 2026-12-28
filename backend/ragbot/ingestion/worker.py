@@ -1,21 +1,24 @@
-"""Bounded durable ingestion worker (Phase 2).
+"""Bounded durable ingestion worker (parsing/chunking stages).
 
 The worker is a separate process from FastAPI: work exists only as
 SQLite job rows (never an in-memory queue), claimed transactionally
 under a lease with heartbeats. Each job walks
 ``queued → parsing → chunking → awaiting_indexing`` for both the job
-and its document; embeddings/indexing (later phases) resume from
-``awaiting_indexing``. A document is therefore never reported ready
-or searchable by this worker.
+and its document, where it parks (lease released) until the Phase 3
+indexing worker (:mod:`ragbot.ingestion.indexing_worker`) claims the
+same job and walks it to ``succeeded``/``ready``. This worker never
+reports a document ready or searchable.
 
 Failure handling: parser/chunking/file errors fail only that
 job+document (validated transitions with the real error message) and
 the worker continues with the next job. Stale leases from a crashed
 worker are recovered at startup and on every pass
 (:meth:`IngestionJobRepository.recover_stale_jobs`): requeued while
-attempts remain, left ``failed`` once exhausted. Chunk persistence is
-replace-in-one-transaction, so retries are idempotent, and chunk IDs
-are deterministic per document ordinal.
+attempts remain, left ``failed`` once exhausted. A job requeued after
+a crash during *indexing* lands back here; its document is reset
+(``embedding``/``indexing`` → ``failed``(reason) → ``queued``) and
+re-parsed — chunk replacement is idempotent, so the retry converges.
+Chunk IDs are deterministic per document ordinal.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ import uuid
 from ragbot.config import Settings
 from ragbot.documents import DocumentOrigin
 from ragbot.ingestion.chunking import CHUNKER_VERSION, chunk_blocks
+from ragbot.ingestion.indexing import LeaseLostError
 from ragbot.ingestion.parser import (
     DocumentParser,
     parse_document_file,
@@ -47,10 +51,6 @@ from ragbot.storage.states import (
 __all__ = ["IngestionWorker", "LeaseLostError", "ProcessingError"]
 
 logger = logging.getLogger("ragbot.ingestion.worker")
-
-
-class LeaseLostError(RuntimeError):
-    """This worker no longer owns the job lease; abort without failing it."""
 
 
 class ProcessingError(RuntimeError):
@@ -76,6 +76,11 @@ class IngestionWorker:
         )
         self._parsers = parsers
         self.worker_id = worker_id or (f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}")
+
+    @property
+    def database(self) -> Database:
+        """The database this worker was composed with (shared composition)."""
+        return self._database
 
     # -- public loops ------------------------------------------------------------
 
@@ -136,8 +141,9 @@ class IngestionWorker:
     def _process_claimed(self, job: IngestionJobRecord) -> None:
         if job.kind != "ingest":
             raise ProcessingError(
-                f"job kind {job.kind!r} is not supported until the indexing "
-                "phase; this worker only processes 'ingest' jobs"
+                f"job kind {job.kind!r} is not supported by the parsing "
+                "worker; it only processes 'ingest' jobs "
+                "(parsing/chunking, then the indexing worker resumes)"
             )
         if job.document_id is None:
             raise ProcessingError("ingest job has no document_id")
@@ -224,10 +230,15 @@ class IngestionWorker:
     def _reset_document_for_attempt(self, document: DocumentRecord) -> DocumentRecord:
         """Bring a document back to ``queued`` for a (re)attempt.
 
-        ``failed`` retries via the state machine; a document left in
-        ``parsing``/``chunking`` by a crashed attempt is first failed
-        (with that reason recorded) and then requeued. Documents that
-        already progressed past chunking cannot be reprocessed here.
+        ``failed`` retries via the state machine; a document left
+        mid-pipeline by a crashed attempt (``parsing``/``chunking``,
+        or ``embedding``/``indexing`` when an interrupted indexing job
+        was requeued by stale-lease recovery, or parked at
+        ``awaiting_indexing`` with a requeued job) is first failed
+        (with that reason recorded) and then requeued. Re-parsing is
+        idempotent (replace-in-one-transaction), so the retry — and
+        the subsequent re-indexing — converge on identical chunks.
+        A ``ready`` document is never reset by this worker.
         """
         status = DocumentStatus(document.status)
         if status is DocumentStatus.QUEUED:
@@ -236,6 +247,9 @@ class IngestionWorker:
             DocumentStatus.FAILED,
             DocumentStatus.PARSING,
             DocumentStatus.CHUNKING,
+            DocumentStatus.AWAITING_INDEXING,
+            DocumentStatus.EMBEDDING,
+            DocumentStatus.INDEXING,
         ):
             if status is not DocumentStatus.FAILED:
                 self._documents.transition_status(
@@ -246,8 +260,8 @@ class IngestionWorker:
             return self._documents.transition_status(document.id, DocumentStatus.QUEUED)
         raise ProcessingError(
             f"document {document.id!r} is {status.value!r}; a queued ingest "
-            "job cannot (re)process it in this phase (awaiting-indexing is "
-            "where Phase 2 stops)"
+            "job cannot (re)process it (ready documents are re-ingested "
+            "only via an explicit reindex)"
         )
 
     def _require_lease(self, job_id: str) -> None:

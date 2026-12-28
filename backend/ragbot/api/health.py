@@ -1,15 +1,23 @@
-"""Liveness and readiness endpoints (Phase 1).
+"""Liveness and readiness endpoints (Phase 3 indexing awareness).
 
 ``GET /api/v1/health`` is process liveness only: it touches no
 dependency and therefore returns ``ok`` whenever the process serves
-HTTP at all.
+HTTP at all. It never contacts Ollama/Qdrant.
 
-``GET /api/v1/health/ready`` reports *actual initialized* dependencies.
-In Phase 1 the only initialized dependency is SQLite (database +
-migrations, created by the application lifespan). Ollama and Qdrant are
-reported as ``not_initialized`` — honestly unavailable in this phase —
-never probed and never claimed ready before their providers are wired
-into the composition root in later phases.
+``GET /api/v1/health/ready`` reports *actual* dependency states:
+
+* ``sqlite`` — initialized+migrated (application lifespan) or not;
+* ``ollama`` / ``qdrant`` — probed live (short timeout) once the
+  database is initialized: ``ready`` or ``unavailable`` (never
+  reported ready from configuration alone);
+* ``index`` — indexing capability derived from the active manifest
+  plus live probes: ``ready`` | ``unavailable`` | ``not_configured``
+  | ``not_initialized`` | ``rebuild_required``.
+
+Overall readiness stays SQLite-based: degraded indexing capability
+is reported, but document import/status APIs keep working without
+Ollama/Qdrant. Before the lifespan runs (database uninitialized),
+every dependency reports ``not_initialized`` and nothing is probed.
 """
 
 from __future__ import annotations
@@ -20,9 +28,37 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from ragbot.config import Settings
+from ragbot.ingestion.indexing import build_components
+from ragbot.providers.ollama import OllamaClient
+from ragbot.providers.qdrant import QdrantError, QdrantVectorIndex
+from ragbot.storage.catalog import IndexManifestRepository
+from ragbot.storage.records import IndexManifestStatus
+
 __all__ = ["HealthResponse", "ReadinessResponse", "router"]
 
 router = APIRouter(prefix="/api/v1/health", tags=["health"])
+
+#: Budget for readiness probes (separate from provider data timeouts).
+PROBE_TIMEOUT_SECONDS = 2.0
+
+
+def _ollama_available(settings: Settings) -> bool:
+    return OllamaClient(settings, timeout=PROBE_TIMEOUT_SECONDS).is_available()
+
+
+def _qdrant_available(settings: Settings) -> bool:
+    return QdrantVectorIndex(settings, timeout=PROBE_TIMEOUT_SECONDS).is_available()
+
+
+def _alias_target(settings: Settings) -> str | None:
+    """Collection the configured alias points to (None if unset/errored)."""
+    try:
+        return QdrantVectorIndex(settings, timeout=PROBE_TIMEOUT_SECONDS).alias_target(
+            settings.qdrant_collection_alias
+        )
+    except QdrantError:
+        return None
 
 
 class HealthResponse(BaseModel):
@@ -31,8 +67,10 @@ class HealthResponse(BaseModel):
 
 class DependencyStatus(BaseModel):
     status: str
+    detail: str | None = None
     schema_version: int | None = None
     database_name: str | None = None
+    index_version: str | None = None
 
 
 class ReadinessResponse(BaseModel):
@@ -45,27 +83,110 @@ def health() -> HealthResponse:
     return HealthResponse(status="ok")
 
 
+def _index_capability(
+    request: Request, *, ollama_up: bool, qdrant_up: bool
+) -> DependencyStatus:
+    settings: Settings = request.app.state.settings
+    database: Any = request.app.state.database
+    manifests = IndexManifestRepository(database)
+    active = manifests.get_active()
+    if active is None:
+        return DependencyStatus(
+            status="not_initialized", detail="no active index manifest"
+        )
+    if active.vector_dimension is None:
+        return DependencyStatus(
+            status="not_configured",
+            detail=(
+                f"active index {active.index_version!r} has no recorded "
+                "vector dimension"
+            ),
+            index_version=active.index_version,
+        )
+    if not (ollama_up and qdrant_up):
+        missing = ", ".join(
+            name
+            for name, up in (("ollama", ollama_up), ("qdrant", qdrant_up))
+            if not up
+        )
+        return DependencyStatus(
+            status="unavailable",
+            detail=f"indexing unavailable: {missing} unreachable",
+            index_version=active.index_version,
+        )
+    stored = active.metadata.get("components")
+    now = build_components(settings, dimension=active.vector_dimension).to_dict(
+        include_dimension=False
+    )
+    stored_sans_dim = (
+        {key: value for key, value in stored.items() if key != "dimension"}
+        if isinstance(stored, dict)
+        else None
+    )
+    if stored_sans_dim != now:
+        return DependencyStatus(
+            status="rebuild_required",
+            detail=(
+                "configured embedding/index behaviour conflicts with the "
+                f"active index {active.index_version!r}"
+            ),
+            index_version=active.index_version,
+        )
+    target = _alias_target(settings)
+    if target != active.collection_name:
+        pending = target is not None and any(
+            manifest.collection_name == target
+            for manifest in manifests.list_manifests(
+                status=IndexManifestStatus.BUILDING
+            )
+        )
+        detail = (
+            "activation pending reconciliation (alias already switched)"
+            if pending
+            else f"alias points to {target!r}, not the active collection"
+        )
+        return DependencyStatus(
+            status="unavailable",
+            detail=detail,
+            index_version=active.index_version,
+        )
+    return DependencyStatus(status="ready", index_version=active.index_version)
+
+
 @router.get("/ready", response_model=ReadinessResponse)
 def readiness(request: Request) -> JSONResponse:
     database: Any = getattr(request.app.state, "database", None)
+    settings: Settings = request.app.state.settings
     if database is None:
-        sqlite_status = DependencyStatus(status="not_initialized")
-        overall_ready = False
-    else:
-        info = database.health()
-        sqlite_status = DependencyStatus(
-            status=str(info["status"]),
-            schema_version=info["schema_version"],
-            database_name=info["database_name"],
+        body = ReadinessResponse(
+            status="not_ready",
+            dependencies={
+                "sqlite": DependencyStatus(status="not_initialized"),
+                "ollama": DependencyStatus(status="not_initialized"),
+                "qdrant": DependencyStatus(status="not_initialized"),
+                "index": DependencyStatus(status="not_initialized"),
+            },
         )
-        overall_ready = sqlite_status.status == "ready"
+        return JSONResponse(status_code=503, content=body.model_dump())
+
+    info = database.health()
+    sqlite_status = DependencyStatus(
+        status=str(info["status"]),
+        schema_version=info["schema_version"],
+        database_name=info["database_name"],
+    )
+    overall_ready = sqlite_status.status == "ready"
+    ollama_up = _ollama_available(settings)
+    qdrant_up = _qdrant_available(settings)
     body = ReadinessResponse(
         status="ready" if overall_ready else "not_ready",
         dependencies={
             "sqlite": sqlite_status,
-            # Explicitly unavailable in Phase 1 — not probed, not faked.
-            "ollama": DependencyStatus(status="not_initialized"),
-            "qdrant": DependencyStatus(status="not_initialized"),
+            "ollama": DependencyStatus(status="ready" if ollama_up else "unavailable"),
+            "qdrant": DependencyStatus(status="ready" if qdrant_up else "unavailable"),
+            "index": _index_capability(
+                request, ollama_up=ollama_up, qdrant_up=qdrant_up
+            ),
         },
     )
     return JSONResponse(

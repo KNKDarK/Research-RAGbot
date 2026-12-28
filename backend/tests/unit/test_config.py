@@ -232,3 +232,58 @@ def test_worker_settings_defaults_and_env_overrides() -> None:
 def test_invalid_worker_settings_rejected(env: dict[str, str], match: str) -> None:
     with pytest.raises(ConfigurationError, match=match):
         Settings.from_env(env)
+
+
+def test_indexing_settings_defaults_and_env_overrides() -> None:
+    defaults = Settings.from_env({})
+    assert defaults.indexing_lease_seconds == 300
+    assert defaults.indexing_poll_interval_seconds == 1.0
+    assert defaults.indexing_max_attempts == 3
+    assert defaults.embedding_timeout_seconds == 60.0
+    assert defaults.qdrant_timeout_seconds == 30.0
+    assert defaults.embedding_batch_size == 32
+    assert defaults.qdrant_upsert_batch_size == 64
+    assert defaults.qdrant_collection_alias == "ragbot_chunks"
+    overridden = Settings.from_env(
+        {
+            "RAG_INDEXING_LEASE_SECONDS": "600",
+            "RAG_INDEXING_POLL_INTERVAL_SECONDS": "0.5",
+            "RAG_INDEXING_MAX_ATTEMPTS": "5",
+            "RAG_EMBEDDING_TIMEOUT_SECONDS": "120",
+            "RAG_QDRANT_TIMEOUT_SECONDS": "10",
+            "RAG_EMBEDDING_BATCH_SIZE": "16",
+            "RAG_QDRANT_UPSERT_BATCH_SIZE": "128",
+            "RAG_QDRANT_COLLECTION_ALIAS": "my_chunks",
+        }
+    )
+    assert overridden.indexing_lease_seconds == 600
+    assert overridden.indexing_poll_interval_seconds == 0.5
+    assert overridden.indexing_max_attempts == 5
+    assert overridden.embedding_timeout_seconds == 120.0
+    assert overridden.qdrant_timeout_seconds == 10.0
+    assert overridden.embedding_batch_size == 16
+    assert overridden.qdrant_upsert_batch_size == 128
+    assert overridden.qdrant_collection_alias == "my_chunks"
+    # Indexing never depends on the generation model tag.
+    assert overridden.llm_model is None
+
+
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({"RAG_INDEXING_LEASE_SECONDS": "0"}, "indexing_lease_seconds"),
+        ({"RAG_INDEXING_MAX_ATTEMPTS": "-2"}, "indexing_max_attempts"),
+        ({"RAG_INDEXING_POLL_INTERVAL_SECONDS": "0"}, "indexing_poll_interval"),
+        ({"RAG_EMBEDDING_TIMEOUT_SECONDS": "0"}, "embedding_timeout_seconds"),
+        ({"RAG_QDRANT_TIMEOUT_SECONDS": "-1"}, "qdrant_timeout_seconds"),
+        ({"RAG_EMBEDDING_BATCH_SIZE": "0"}, "embedding_batch_size"),
+        ({"RAG_EMBEDDING_BATCH_SIZE": "2048"}, "embedding_batch_size must be <="),
+        ({"RAG_QDRANT_UPSERT_BATCH_SIZE": "0"}, "qdrant_upsert_batch_size"),
+        ({"RAG_QDRANT_COLLECTION_ALIAS": "../evil"}, "qdrant_collection_alias"),
+        ({"RAG_QDRANT_COLLECTION_ALIAS": "has space"}, "qdrant_collection_alias"),
+        ({"RAG_QDRANT_COLLECTION_ALIAS": "-leading"}, "qdrant_collection_alias"),
+    ],
+)
+def test_invalid_indexing_settings_rejected(env: dict[str, str], match: str) -> None:
+    with pytest.raises(ConfigurationError, match=match):
+        Settings.from_env(env)

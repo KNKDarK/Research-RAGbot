@@ -11,13 +11,27 @@ from ragbot.providers.ollama import (
     OllamaUnavailable,
     invoke_with_retry,
 )
+from ragbot.providers.qdrant import (
+    CollectionInfo,
+    QdrantError,
+    QdrantUnavailable,
+    QdrantVectorIndex,
+    VectorIndexProvider,
+    VectorPoint,
+)
 
 __all__ = [
+    "CollectionInfo",
     "EmbeddingProvider",
     "GenerationProvider",
     "ModelCatalogProvider",
     "OllamaClient",
     "OllamaError",
     "OllamaUnavailable",
+    "QdrantError",
+    "QdrantUnavailable",
+    "QdrantVectorIndex",
+    "VectorIndexProvider",
+    "VectorPoint",
     "invoke_with_retry",
 ]

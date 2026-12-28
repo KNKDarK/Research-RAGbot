@@ -30,6 +30,7 @@ Deliberate differences from the legacy module:
 from __future__ import annotations
 
 import json
+import math
 import random
 import time
 import urllib.error
@@ -40,12 +41,23 @@ from typing import TypeVar
 from ragbot.config import Settings
 
 __all__ = [
+    "EMBED_INPUT_SERIALIZATION",
+    "EMBED_NORMALIZATION",
     "OllamaClient",
     "OllamaError",
     "OllamaUnavailable",
     "Transport",
     "invoke_with_retry",
 ]
+
+# Embedding identity recorded in index fingerprints (Phase 3). The
+# serialization is the verbatim chunk text (no prefix/suffix added by
+# this client); normalization is "none" — vectors are used exactly as
+# the model returns them (some models return unit-norm vectors, but
+# this client never renormalizes). Changing either changes vector
+# compatibility and therefore the index fingerprint.
+EMBED_INPUT_SERIALIZATION = "verbatim-text-v1"
+EMBED_NORMALIZATION = "none-provider-returned-v1"
 
 # (method, url, json payload or None, timeout seconds) -> (HTTP status, body)
 Transport = Callable[
@@ -56,7 +68,16 @@ T = TypeVar("T")
 
 
 class OllamaError(RuntimeError):
-    """Ollama returned an error status or a malformed response."""
+    """Ollama returned an error status or a malformed response.
+
+    ``status`` carries the HTTP status when the server responded (used
+    by callers to distinguish transient 5xx failures from permanent
+    4xx configuration errors); it is ``None`` for malformed bodies.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class OllamaUnavailable(OllamaError):
@@ -160,7 +181,9 @@ class OllamaClient:
         if status != 200:
             detail = body.get("error")
             suffix = f": {detail}" if isinstance(detail, str) and detail else ""
-            raise OllamaError(f"Ollama {method} {path} returned HTTP {status}{suffix}")
+            raise OllamaError(
+                f"Ollama {method} {path} returned HTTP {status}{suffix}", status=status
+            )
         return body
 
     # -- health / catalog ---------------------------------------------------
@@ -203,11 +226,33 @@ class OllamaClient:
 
     # -- inference ----------------------------------------------------------
 
+    # Fingerprint identity used by the Phase 3 indexing layer. These
+    # mirror the module constants; fakes/substitutes must declare their
+    # own values so incompatible behaviour cannot share an index.
+    provider_name = "ollama"
+    input_serialization = EMBED_INPUT_SERIALIZATION
+    normalization = EMBED_NORMALIZATION
+
     def embed(
-        self, texts: Sequence[str], *, model: str | None = None
+        self,
+        texts: Sequence[str],
+        *,
+        model: str | None = None,
+        batch_size: int | None = None,
     ) -> list[list[float]]:
+        """Embed texts, one vector per input, order preserved.
+
+        ``batch_size`` bounds each HTTP request (``None`` = one request
+        for all inputs, the historical behaviour). Batches are embedded
+        sequentially and concatenated, so result order never changes.
+        A missing model is reported by the server as an error — this
+        client never pulls models. Every vector is validated: numeric,
+        non-empty, finite, and a consistent dimension across the call.
+        """
         if not texts:
             raise ValueError("texts must contain at least one item")
+        if batch_size is not None and batch_size <= 0:
+            raise ValueError("batch_size must be > 0 when given")
         cleaned: list[str] = []
         for index, text in enumerate(texts):
             if not isinstance(text, str) or not text.strip():
@@ -215,11 +260,33 @@ class OllamaClient:
             cleaned.append(text)
         model_name = (model or self._settings.embed_model).strip()
 
+        chunks = (
+            [cleaned]
+            if batch_size is None
+            else [
+                cleaned[i : i + batch_size] for i in range(0, len(cleaned), batch_size)
+            ]
+        )
+        result: list[list[float]] = []
+        dimension: int | None = None
+        for batch in chunks:
+            vectors = self._embed_batch(batch, model_name)
+            for vector in vectors:
+                if dimension is None:
+                    dimension = len(vector)
+                elif len(vector) != dimension:
+                    raise OllamaError(
+                        "Ollama /api/embed returned inconsistent embedding dimensions"
+                    )
+                result.append(vector)
+        return result
+
+    def _embed_batch(self, batch: list[str], model_name: str) -> list[list[float]]:
         body = self._request(
-            "POST", "/api/embed", {"model": model_name, "input": cleaned}
+            "POST", "/api/embed", {"model": model_name, "input": batch}
         )
         embeddings = body.get("embeddings")
-        if not isinstance(embeddings, list) or len(embeddings) != len(cleaned):
+        if not isinstance(embeddings, list) or len(embeddings) != len(batch):
             raise OllamaError(
                 "Ollama /api/embed response must contain one embedding per input"
             )
@@ -230,12 +297,15 @@ class OllamaClient:
                 not isinstance(vector, list)
                 or not vector
                 or any(
-                    isinstance(value, bool) or not isinstance(value, (int, float))
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
                     for value in vector
                 )
             ):
                 raise OllamaError(
-                    "Ollama /api/embed response contains a malformed embedding"
+                    "Ollama /api/embed response contains a malformed or "
+                    "non-finite embedding"
                 )
             if dimension is None:
                 dimension = len(vector)

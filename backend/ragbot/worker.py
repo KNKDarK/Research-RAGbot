@@ -1,12 +1,20 @@
-"""Standalone ingestion worker entry point (separate from FastAPI).
+"""Standalone ingestion+indexing worker entry point (separate from FastAPI).
 
 Usage:
     python -m ragbot.worker          # poll forever (Ctrl-C to stop)
     python -m ragbot.worker --once   # drain claimable jobs, then exit
 
-Startup recovers stale leases, then processes durable SQLite jobs.
-No job is ever held only in memory: kill this process at any point and
-the next worker resumes from the database (see lease recovery).
+Two durable loops share one process and one database: the parsing
+worker (``queued -> parsing -> chunking -> awaiting_indexing``) and
+the indexing worker (``awaiting_indexing -> embedding -> indexing ->
+succeeded/ready``, Phase 3). Work exists only as SQLite job rows
+under transactional leases — kill this process at any point and the
+next worker resumes from the database (stale-lease recovery plus
+index-activation reconciliation at startup).
+
+With Ollama and/or Qdrant unavailable, parsing keeps working and
+indexing defers explicitly (documents stay ``awaiting_indexing``);
+the API is unaffected either way.
 """
 
 from __future__ import annotations
@@ -14,9 +22,13 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import time
 
 from ragbot.config import Settings
+from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import build_worker
+
+logger = logging.getLogger("ragbot.worker")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,22 +46,41 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
         stream=sys.stdout,
     )
-    worker = build_worker(settings)
-    recovered = worker.recover_stale_jobs()
+    parse_worker = build_worker(settings)
+    # Share the parsing worker's initialized Database handle.
+    index_worker = IndexingWorker(parse_worker.database, settings)
+    recovered = parse_worker.recover_stale_jobs()
     if recovered:
-        logging.getLogger("ragbot.worker").warning(
-            "recovered %s stale job(s) at startup", len(recovered)
-        )
+        logger.warning("recovered %s stale job(s) at startup", len(recovered))
+    reconciled = index_worker.reconcile()
+    if reconciled.get("actions"):
+        logger.warning("index reconciliation: %s", reconciled["actions"])
+
     if args.once:
-        processed = worker.run_until_idle()
-        logging.getLogger("ragbot.worker").info(
-            "processed %s job(s); exiting (--once)", processed
-        )
+        total = 0
+        while True:
+            parsed = parse_worker.run_until_idle()
+            indexed = index_worker.run_until_idle()
+            total += parsed + indexed
+            if parsed == 0 and indexed == 0:
+                break
+        logger.info("processed %s job(s); exiting (--once)", total)
         return 0
+
+    logger.info("worker starting (parsing + indexing loops)")
     try:
-        worker.run_forever()
+        while True:
+            did_work = parse_worker.process_one()
+            did_work = index_worker.process_one() or did_work
+            if not did_work:
+                time.sleep(
+                    min(
+                        settings.ingestion_poll_interval_seconds,
+                        settings.indexing_poll_interval_seconds,
+                    )
+                )
     except KeyboardInterrupt:
-        logging.getLogger("ragbot.worker").info("worker stopped by operator")
+        logger.info("worker stopped by operator")
     return 0
 
 

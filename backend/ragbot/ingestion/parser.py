@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 __all__ = [
+    "KNOWN_PARSER_VERSIONS",
     "DoclingDocumentParser",
     "DocumentParser",
     "MarkdownDocumentParser",
@@ -230,6 +231,13 @@ _register(TextDocumentParser())
 _register(MarkdownDocumentParser())
 _register(PyMuPDFDocumentParser())
 # Docling is deliberately NOT registered: see class docstring.
+
+# Versions of the parsers that can produce chunks today. Recorded in
+# the Phase 3 index fingerprint: a parser change alters chunk text, so
+# it is a re-chunking (not merely re-embedding) compatibility break.
+KNOWN_PARSER_VERSIONS: tuple[str, ...] = tuple(
+    sorted({parser.version for parser in _DEFAULT_PARSERS.values()})
+)
 
 
 def get_parser(

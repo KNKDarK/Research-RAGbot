@@ -29,6 +29,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from ragbot import __version__
 from ragbot.api.documents import router as documents_router
 from ragbot.api.health import router as health_router
+from ragbot.api.indexing import router as indexing_router
 from ragbot.config import Settings
 from ragbot.storage.database import Database
 
@@ -153,6 +154,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(health_router)
     app.include_router(documents_router)
+    app.include_router(indexing_router)
     return app
 
 

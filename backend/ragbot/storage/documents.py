@@ -182,9 +182,12 @@ class DocumentRepository:
         collection_id: str | None = None,
         status: DocumentStatus | str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[DocumentRecord]:
         if limit <= 0:
             raise ValueError("limit must be > 0")
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
         clauses: list[str] = []
         params: list[object] = []
         if collection_id is not None:
@@ -196,10 +199,36 @@ class DocumentRepository:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._database.connection() as conn:
             rows = conn.execute(
-                f"SELECT * FROM documents {where} ORDER BY created_at, id LIMIT ?",
-                (*params, limit),
+                f"SELECT * FROM documents {where} ORDER BY created_at, id "
+                "LIMIT ? OFFSET ?",
+                (*params, limit, offset),
             ).fetchall()
         return [DocumentRecord.from_row(row) for row in rows]
+
+    def count_documents(self, *, status: DocumentStatus | str | None = None) -> int:
+        clauses: list[str] = []
+        params: list[object] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(str(DocumentStatus(status).value))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._database.connection() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM documents {where}", params
+            ).fetchone()
+        return int(row[0])
+
+    def count_chunks(self, *, index_version: str | None = None) -> int:
+        """Total chunks, or only those stamped with one index version."""
+        with self._database.connection() as conn:
+            if index_version is None:
+                row = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM chunks WHERE index_version = ?",
+                    (index_version,),
+                ).fetchone()
+        return int(row[0])
 
     def transition_status(
         self,
@@ -246,6 +275,81 @@ class DocumentRepository:
                 "SELECT * FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
             return DocumentRecord.from_row(updated)
+
+    def complete_indexing(
+        self,
+        document_id: str,
+        *,
+        embedding_model: str,
+        index_version: str,
+    ) -> DocumentRecord:
+        """Stamp embedding/index metadata and move ``indexing -> ready``.
+
+        One transaction: the document row and all its chunk rows are
+        stamped and the document transitions in the same commit, so a
+        crash cannot leave a ready document with unstamped chunks (or
+        vice versa). Callers must have *verified* the vectors exist in
+        the active index before calling — this method is the SQLite
+        half of "ready"; Qdrant verification is the caller's job.
+        """
+        if not embedding_model.strip() or not index_version.strip():
+            raise ValueError("embedding_model and index_version must be non-empty")
+        now = utc_now_iso()
+        with self._database.connection() as conn, self._database.transaction(conn):
+            row = conn.execute(
+                "SELECT status FROM documents WHERE id = ?", (document_id,)
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"document {document_id!r} not found")
+            current = DocumentStatus(row["status"])
+            validate_document_transition(current, DocumentStatus.READY)
+            cursor = conn.execute(
+                "UPDATE documents SET status = 'ready', embedding_model = ?, "
+                "index_version = ?, error_message = NULL, updated_at = ? "
+                "WHERE id = ? AND status = ?",
+                (embedding_model, index_version, now, document_id, current.value),
+            )
+            if cursor.rowcount != 1:
+                raise InvalidStateTransitionRace(document_id, current)
+            conn.execute(
+                "UPDATE chunks SET embedding_model = ?, index_version = ? "
+                "WHERE document_id = ?",
+                (embedding_model, index_version, document_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM documents WHERE id = ?", (document_id,)
+            ).fetchone()
+            return DocumentRecord.from_row(updated)
+
+    def restamp_index_metadata(
+        self,
+        *,
+        from_index_version: str,
+        embedding_model: str,
+        index_version: str,
+    ) -> tuple[int, int]:
+        """Re-point ready documents/chunks from one index version to another.
+
+        Used by index rebuild activation: after the alias switch and
+        manifest activation, every previously-ready document and its
+        chunks are restamped to the new version/model in one
+        transaction. Idempotent — rows already on the new version are
+        untouched, so a crashed activation can simply be re-run.
+        Returns ``(documents_restamped, chunks_restamped)``.
+        """
+        now = utc_now_iso()
+        with self._database.connection() as conn, self._database.transaction(conn):
+            doc_cursor = conn.execute(
+                "UPDATE documents SET embedding_model = ?, index_version = ?, "
+                "updated_at = ? WHERE index_version = ? AND status = 'ready'",
+                (embedding_model, index_version, now, from_index_version),
+            )
+            chunk_cursor = conn.execute(
+                "UPDATE chunks SET embedding_model = ?, index_version = ? "
+                "WHERE index_version = ?",
+                (embedding_model, index_version, from_index_version),
+            )
+        return int(doc_cursor.rowcount), int(chunk_cursor.rowcount)
 
     # -- paper metadata ------------------------------------------------------
 

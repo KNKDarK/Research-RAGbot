@@ -22,6 +22,7 @@ Safety properties enforced here:
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -45,6 +46,7 @@ class ExecutionMode(StrEnum):
 
 _DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 _DEFAULT_QDRANT_URL = "http://127.0.0.1:6333"
+_COLLECTION_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _PLACEHOLDER_PREFIXES = ("replace_with", "your_", "<")
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
@@ -102,6 +104,17 @@ class Settings:
     ingestion_lease_seconds: int = 120
     ingestion_poll_interval_seconds: float = 1.0
     ingestion_max_attempts: int = 3
+    # Phase 3 indexing: separate lease/poll/retry knobs, provider
+    # timeouts, and bounded batch sizes. The Qdrant alias is the stable
+    # public name retrieval will use; versioned collections sit behind it.
+    indexing_lease_seconds: int = 300
+    indexing_poll_interval_seconds: float = 1.0
+    indexing_max_attempts: int = 3
+    embedding_timeout_seconds: float = 60.0
+    qdrant_timeout_seconds: float = 30.0
+    embedding_batch_size: int = 32
+    qdrant_upsert_batch_size: int = 64
+    qdrant_collection_alias: str = "ragbot_chunks"
     offload_observation_seconds: int = 30
     offload_cooldown_seconds: int = 120
     offload_max_layer_step: int = 2
@@ -140,6 +153,7 @@ class Settings:
             "environment",
             "bind_host",
             "log_level",
+            "qdrant_collection_alias",
         ):
             value = getattr(self, field_name)
             if not isinstance(value, str) or not value.strip():
@@ -225,8 +239,35 @@ class Settings:
             "ingestion_workers",
             "ingestion_lease_seconds",
             "ingestion_max_attempts",
+            "indexing_lease_seconds",
+            "indexing_max_attempts",
         ):
             _require_positive(field_name, getattr(self, field_name))
+        for field_name in ("embedding_batch_size", "qdrant_upsert_batch_size"):
+            batch = getattr(self, field_name)
+            _require_positive(field_name, batch)
+            if batch > 1024:
+                raise ConfigurationError(
+                    f"{field_name} must be <= 1024 (bounded batches), got {batch}"
+                )
+        if not _COLLECTION_ALIAS_RE.match(self.qdrant_collection_alias):
+            raise ConfigurationError(
+                "qdrant_collection_alias must match [A-Za-z0-9][A-Za-z0-9_-]{0,63}, "
+                f"got {self.qdrant_collection_alias!r}"
+            )
+        for field_name in (
+            "embedding_timeout_seconds",
+            "qdrant_timeout_seconds",
+            "indexing_poll_interval_seconds",
+        ):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigurationError(
+                    f"{field_name} must be a number > 0, got {value!r}"
+                )
+            if not value > 0:
+                raise ConfigurationError(f"{field_name} must be > 0, got {value!r}")
+            object.__setattr__(self, field_name, float(value))
         for field_name in (
             "child_chunk_overlap",
             "offload_observation_seconds",
@@ -413,6 +454,19 @@ class Settings:
                 "RAG_INGESTION_POLL_INTERVAL_SECONDS", 1.0
             ),
             ingestion_max_attempts=get_int("RAG_INGESTION_MAX_ATTEMPTS", 3),
+            indexing_lease_seconds=get_int("RAG_INDEXING_LEASE_SECONDS", 300),
+            indexing_poll_interval_seconds=get_float(
+                "RAG_INDEXING_POLL_INTERVAL_SECONDS", 1.0
+            ),
+            indexing_max_attempts=get_int("RAG_INDEXING_MAX_ATTEMPTS", 3),
+            embedding_timeout_seconds=get_float("RAG_EMBEDDING_TIMEOUT_SECONDS", 60.0),
+            qdrant_timeout_seconds=get_float("RAG_QDRANT_TIMEOUT_SECONDS", 30.0),
+            embedding_batch_size=get_int("RAG_EMBEDDING_BATCH_SIZE", 32),
+            qdrant_upsert_batch_size=get_int("RAG_QDRANT_UPSERT_BATCH_SIZE", 64),
+            qdrant_collection_alias=(
+                get_str("RAG_QDRANT_COLLECTION_ALIAS", "ragbot_chunks")
+                or "ragbot_chunks"
+            ),
             offload_observation_seconds=get_int("RAG_OFFLOAD_OBSERVATION_SECONDS", 30),
             offload_cooldown_seconds=get_int("RAG_OFFLOAD_COOLDOWN_SECONDS", 120),
             offload_max_layer_step=get_int("RAG_OFFLOAD_MAX_LAYER_STEP", 2),
