@@ -1,4 +1,4 @@
-# Backend (target v1) — Phases 1–4B
+# Backend (target v1) — Phases 1–5A
 
 Local-first FastAPI backend for the RAG research assistant. **Phase 1**
 built the foundation: typed configuration, authoritative SQLite storage
@@ -26,6 +26,10 @@ citations are backend-validated against the evidence supplied for
 that answer, and terminal states (completed/cancelled/failed/
 interrupted) are persisted honestly. No evidence → the model is not
 called and a deterministic insufficient-evidence answer is stored.
+**Phase 5A adds a reproducible retrieval evaluation harness**
+(versioned datasets, deterministic hit/recall/MRR metrics, JSON
+reports, baseline comparison) measuring the Phase 4A pipeline
+unchanged — evaluation deliberately precedes any reranker work.
 
 Explicitly **not yet** (later roadmap phases): reranking, query
 rewriting/follow-up handling (questions are answered standalone
@@ -334,6 +338,168 @@ docker compose -f docker-compose.qdrant.yml up -d   # Qdrant on 127.0.0.1:6333
 ollama list                                          # confirm bge-m3 present (pull it yourself if wanted)
 uv run pytest -q -m integration                      # real FTS5 + Qdrant search + end-to-end (self-skips missing services)
 ```
+
+## Retrieval evaluation (Phase 5A)
+
+Evaluation comes **before** reranking on purpose: without labelled
+queries and a pinned baseline, a future reranker (or any ranking
+change) cannot be shown to help or regress — per query, not just on
+average — and infrastructure failures can masquerade as poor
+retrieval. The harness measures the Phase 4A pipeline exactly as
+shipped; it changes no production ranking behaviour.
+
+### Dataset format
+
+Versioned JSON (`format_version: 1`). Loading is strict: unknown
+fields, duplicate query ids, duplicate gold ids, empty queries,
+empty scope lists (empty never means "all"), invalid origins, and
+labelled queries without gold are rejected. Chunk gold and document
+gold are separate metric families; `acceptable_chunk_ids` are
+explicit substitutes reported separately; `labelled: false` marks
+an unlabelled diagnostic excluded from aggregates. Relevance is
+never inferred from LLM answers.
+
+```json
+{
+  "format_version": 1,
+  "name": "my-papers",
+  "revision": "1",
+  "description": "Manually labelled questions over my paper library.",
+  "corpus": "papers-2026-12-index-idx-xxxx (active index at labelling time)",
+  "methodology": "Labelled by reading the chunks; gold ids exported from SQLite.",
+  "synthetic": false,
+  "queries": [
+    {
+      "query_id": "smith2023-method-1",
+      "query": "How did Smith et al. estimate the treatment effect?",
+      "relevant_chunk_ids": ["chunk-<id-from-sqlite>"],
+      "acceptable_chunk_ids": [],
+      "relevant_document_ids": ["doc-<smith-2023-id>"],
+      "document_ids": null,
+      "origin": null,
+      "category": "single-paper-lookup",
+      "tags": ["methods"],
+      "notes": "Answer passage is in the Methods section, chunk 4.",
+      "labelled": true
+    }
+  ]
+}
+```
+
+The report records the dataset **content hash** (SHA-256 of the
+file), so a baseline is only comparable against the identical
+dataset revision.
+
+### Metrics
+
+Macro-averaged over eligible labelled, successfully evaluated
+queries (valid zero-result queries count as zeros; failed queries
+are excluded and reported separately, never scored as zero):
+
+- chunk and document (separately): hit rate@k, recall@k
+  (`|G ∩ P@k| / |G|`), MRR@k for k ∈ {1, 3, 6, 10} — reciprocal
+  rank is 0 when no relevant item is within k;
+- query counts (total/evaluated/failed/zero-result/degraded/
+  truncated), evidence-count distribution, parent-expanded count
+  (expansion never inflates recall: evidence counts by child id);
+- latency p50/p95, nearest-rank method, descriptive only — never a
+  pass/fail gate, and fake-mode numbers prove nothing about real
+  provider latency.
+
+Candidate-pool recall is reported as **unavailable**: retrieval
+diagnostics expose candidate counts, not pre-evidence ordered ids.
+
+### CLI
+
+```bash
+# Synthetic smoke fixture (default): temp storage, fake providers.
+# Exercises the harness only — NOT evidence of real quality.
+uv run python -m ragbot.evaluate --output artifacts/smoke-report.json
+
+# Configured database, lexical leg only (dense unavailable-fake).
+# Read-only; requires explicit opt-in:
+uv run python -m ragbot.evaluate --mode sqlite --allow-live \
+  --dataset eval/my-dataset.json --output artifacts/report.json
+
+# Real Ollama + Qdrant, read-only (explicit opt-in required):
+uv run python -m ragbot.evaluate --mode live --allow-live \
+  --dataset eval/my-dataset.json --output artifacts/report.json
+
+# Run + compare against a previous report (never overwrites it):
+uv run python -m ragbot.evaluate --mode live --allow-live \
+  --dataset eval/my-dataset.json --output artifacts/report.json \
+  --baseline artifacts/baseline.json \
+  --comparison-output artifacts/comparison.json \
+  --threshold chunk_recall@6=0.05
+
+# Compare two existing reports (no retrieval executed):
+uv run python -m ragbot.evaluate compare --baseline old.json \
+  --current new.json --output comparison.json
+```
+
+Exit codes: `0` success; `1` operational failure (for `run`, also
+when any/all queries failed — the report is still written whenever
+execution happened); `2` usage errors. A comparison is
+**incomparable** when dataset name/revision/hash, retrieval
+config, or index identity differ; deltas are still printed for
+inspection but must not be read as improvement. Per-query
+improved/regressed and newly-failed lists are always reported.
+
+Reports record: schema version, dataset identity + content hash,
+retrieval config, embedding provider/model, active index identity
+(when available), app git commit (when detectable), timestamp,
+execution mode, environment verification (`verified` only when a
+live probe actually succeeded), aggregates, per-query results, and
+errors. Absolute paths, secrets, and corpora are never included
+(error details are bounded and scrubbed). Write default artifacts
+to the ignored `artifacts/` directory; only the smoke dataset and
+its curated baseline are committed (under `eval/`).
+
+### Smoke fixture (committed)
+
+`eval/smoke-dataset.json` + `eval/baseline-smoke.json` are the
+deterministic synthetic fixture (four tiny documents, fake
+providers, temp storage). Regenerate after intentional fixture
+changes:
+
+```bash
+uv run python -m ragbot.evaluate --output eval/baseline-smoke.json \
+  --emit-dataset eval/smoke-dataset.json
+```
+
+Tests pin both files against fresh builds, so fixture drift fails
+loudly instead of silently changing expectations.
+
+### Building a manually labelled real-paper dataset
+
+1. Freeze the corpus: note the active index version; export chunk
+   ids from SQLite (`chunks` table, `ordinal` order per document).
+2. Write questions a researcher would ask; record `category`
+   (recommended: `single-paper-lookup`, `section-spanning`,
+   `lexically-distinctive`, `semantic`, `multi-paper-coverage`,
+   `conflicting-evidence`, `unanswerable`, later
+   `citation-support`).
+3. Label by **reading the chunks** (open the passage, confirm it
+   answers the query); never derive gold from generated answers.
+   Use `acceptable_chunk_ids` only for genuine substitutes.
+4. Keep scope `null` unless testing scoping; for unanswerable
+   probes use `labelled: false` diagnostics (excluded from scores)
+   or gold-free categories only if deliberately scored later.
+5. Bump `revision` for any label change; the content hash in every
+   report makes stale baselines incomparable automatically.
+6. Baseline first (`--mode live` on your machine), then iterate.
+
+### Safety guarantees
+
+Evaluation is read-only with respect to production state: it never
+calls the generation model, creates chats or generation requests,
+writes to Qdrant, activates/rebuilds indexes, or modifies
+documents/chunks/FTS5/manifests/settings. `sqlite`/`live` modes
+require `--allow-live` and refuse to create a missing database.
+In this sandbox no Ollama/Qdrant servers were reachable: fakes-mode
+results are verified, closed-port `live` honesty is verified, and
+real-server retrieval quality remains **unverified** (integration
+skips are not verification).
 
 ## Tests and checks
 
