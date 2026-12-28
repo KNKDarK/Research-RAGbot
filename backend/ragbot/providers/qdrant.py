@@ -38,6 +38,7 @@ __all__ = [
     "QdrantError",
     "QdrantUnavailable",
     "QdrantVectorIndex",
+    "ScoredPoint",
     "Transport",
     "VectorIndexProvider",
     "VectorPoint",
@@ -81,6 +82,15 @@ class VectorPoint:
 
 
 @dataclass(frozen=True)
+class ScoredPoint:
+    """One search hit: point id, server score, and (metadata) payload."""
+
+    id: str
+    score: float
+    payload: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class CollectionInfo:
     name: str
     points_count: int
@@ -116,6 +126,18 @@ class VectorIndexProvider(Protocol):
         document_id: str | None = None,
         index_version: str | None = None,
     ) -> int: ...
+
+    def search_points(
+        self,
+        collection_name: str,
+        vector: Sequence[float],
+        *,
+        limit: int,
+        document_ids: Sequence[str] | None = None,
+        origin: str | None = None,
+    ) -> list[ScoredPoint]:
+        """Server-side vector search with metadata filters (best first)."""
+        ...
 
     def list_aliases(self) -> dict[str, str]:
         """Map alias name -> collection name."""
@@ -405,6 +427,78 @@ class QdrantVectorIndex:
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             raise QdrantError("Qdrant count response has no valid count")
         return count
+
+    def search_points(
+        self,
+        collection_name: str,
+        vector: Sequence[float],
+        *,
+        limit: int,
+        document_ids: Sequence[str] | None = None,
+        origin: str | None = None,
+    ) -> list[ScoredPoint]:
+        """Search by vector, returning point ids + scores (best first).
+
+        ``collection_name`` may be a validated alias (Qdrant resolves
+        it server-side); callers must validate it points at the active
+        collection before searching. Filters are applied server-side;
+        payloads (metadata only) are returned so callers can map point
+        ids back to chunk ids — full text is never stored here and
+        must be re-fetched from SQLite.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        vector_list = list(vector)
+        if not vector_list or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            for value in vector_list
+        ):
+            raise ValueError("query vector must be non-empty, numeric, and finite")
+        must: list[dict[str, object]] = []
+        if document_ids:
+            must.append({"key": "document_id", "match": {"any": list(document_ids)}})
+        if origin is not None:
+            must.append({"key": "origin", "match": {"value": origin}})
+        payload: dict[str, object] = {
+            "vector": [float(value) for value in vector_list],
+            "limit": limit,
+            "with_payload": True,
+        }
+        if must:
+            payload["filter"] = {"must": must}
+        body = self._call(
+            "POST", f"/collections/{collection_name}/points/search", payload
+        )
+        result = body.get("result")
+        if not isinstance(result, list):
+            raise QdrantError("Qdrant search response has no result list")
+        points: list[ScoredPoint] = []
+        for entry in result:
+            if not isinstance(entry, Mapping):
+                raise QdrantError("Qdrant search result contains a malformed hit")
+            point_id = entry.get("id")
+            score = entry.get("score")
+            point_payload = entry.get("payload")
+            if (
+                not isinstance(point_id, str)
+                or isinstance(score, bool)
+                or not isinstance(score, (int, float))
+                or not math.isfinite(float(score))
+                or (
+                    point_payload is not None and not isinstance(point_payload, Mapping)
+                )
+            ):
+                raise QdrantError("Qdrant search result contains a malformed hit")
+            points.append(
+                ScoredPoint(
+                    id=point_id,
+                    score=float(score),
+                    payload=dict(point_payload) if point_payload else {},
+                )
+            )
+        return points
 
     # -- aliases -------------------------------------------------------------------
 

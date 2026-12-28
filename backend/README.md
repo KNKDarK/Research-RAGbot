@@ -1,4 +1,4 @@
-# Backend (target v1) — Phases 1–3
+# Backend (target v1) — Phases 1–4A
 
 Local-first FastAPI backend for the RAG research assistant. **Phase 1**
 built the foundation: typed configuration, authoritative SQLite storage
@@ -14,12 +14,18 @@ an atomic alias, verifies exact point counts, and only then marks
 documents `ready`. Index version identity is a fingerprint of everything
 affecting vector compatibility; configuration changes require an
 explicit rebuild (never a silent overwrite of the active collection).
+**Phase 4A adds hybrid retrieval + parent-aware evidence** (no
+generation): `POST /api/v1/search` fuses Qdrant dense candidates with
+SQLite FTS5 lexical candidates via reciprocal-rank fusion,
+revalidates every candidate against authoritative SQLite state, and
+returns bounded evidence blocks labelled `E1…En` mapped to stable
+chunk/document ids — ready for Phase 4B cited generation.
 
-Explicitly **not yet** (later roadmap phases): retrieval/search
-endpoints, reranking, generation/LLM calls in the app, React/Tauri UI,
-multi-paper reasoning, hybrid retrieval/FTS5, and GPU adaptation. The
-Ollama generation client exists but is unused by the app (`RAG_LLM_MODEL`
-is not required for indexing or startup). The legacy Streamlit
+Explicitly **not yet** (later roadmap phases): LLM answer generation,
+chat/streaming, reranking, React/Tauri UI, multi-paper reasoning, and
+GPU adaptation. The Ollama generation client exists but is unused by
+the app (`RAG_LLM_MODEL` is not required for indexing, retrieval, or
+startup). The legacy Streamlit
 application (`../app.py`, `../engine.py`, `../requirements.txt`) is
 untouched; ChromaDB, if present locally, remains a legacy backup only —
 its vectors are never reused with BGE-M3.
@@ -103,7 +109,8 @@ Endpoints:
 | Route | Meaning |
 |---|---|
 | `GET /api/v1/health` | Process liveness only — touches no dependency, never probes. |
-| `GET /api/v1/health/ready` | Dependency readiness. `200` when SQLite is initialized+migrated (indexing degradation is reported per-dependency, not fatal). Ollama/Qdrant are probed live; the `index` capability reports `ready`/`unavailable`/`not_configured`/`not_initialized`/`rebuild_required`. |
+| `GET /api/v1/health/ready` | Dependency readiness. `200` when SQLite is initialized+migrated (indexing/retrieval degradation is reported per-dependency, not fatal). Ollama/Qdrant are probed live; the `index` capability reports `ready`/`unavailable`/`not_configured`/`not_initialized`/`rebuild_required`; the `retrieval` capability probes SQLite FTS5 availability explicitly. |
+| `POST /api/v1/search` | Hybrid retrieval (Phase 4A). Body: `query` (required, non-empty), optional `document_ids`, `origin` (`preloaded`/`uploaded`), `limit`. Returns bounded parent-aware evidence labelled `E1…En` with chunk/document mapping, applied scope, diagnostics, and timing. Read-only; never requires `RAG_LLM_MODEL`. Errors: `422 validation_error`, `409 rebuild_required`, `503 index_unavailable`/`service_not_ready`/`retrieval_unavailable`. |
 | `POST /api/v1/documents/import` | Multipart import (`file` required; `origin` default `uploaded`, `collection_id` default `default`). `201` new / `200` exact duplicate. Unsafe names/extensions → `422`. |
 | `GET /api/v1/documents` | List documents (`collection_id`, `status`, `limit` filters). |
 | `GET /api/v1/documents/{id}` | Document detail with **measured** parent/chunk counts and embedding/index versions once indexed. |
@@ -114,7 +121,10 @@ Endpoints:
 All errors use one envelope:
 `{"error": {"code": "...", "message": "...", "details": null}}`
 (codes: `not_found`, `validation_error`, `http_error`,
-`internal_error`). Every response carries an `X-Request-ID` header
+`internal_error`, plus search-specific `rebuild_required`,
+`index_unavailable`, `service_not_ready`, `retrieval_unavailable`,
+with an actionable `details.hint` where relevant). Every response
+carries an `X-Request-ID` header
 (inbound value preserved, otherwise generated). Logs are one JSON
 object per line on stdout (`timestamp`, `level`, `logger`, `message`).
 
@@ -161,6 +171,17 @@ Indexing settings (Phase 3):
 | `RAG_INDEXING_POLL_INTERVAL_SECONDS` | `1.0` | Indexing loop poll (must be > 0). |
 | `RAG_INDEXING_MAX_ATTEMPTS` | `3` | Indexing stale-lease attempt budget. |
 
+Retrieval settings (Phase 4A):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `RAG_DENSE_CANDIDATES` | `30` | Qdrant candidates per search. |
+| `RAG_LEXICAL_CANDIDATES` | `30` | FTS5 candidates per search. |
+| `RAG_FINAL_EVIDENCE_BLOCKS` | `6` | Default evidence items per search. |
+| `RAG_EVIDENCE_TOKEN_BUDGET` | `4500` | Word-token budget for evidence text (approximation — see below). |
+| `RAG_RRF_RANK_CONSTANT` | `60` | Reciprocal-rank fusion constant k (must be > 0). |
+| `RAG_RETRIEVAL_MAX_RESULTS` | `25` | Server-side cap on evidence items (1..100; larger requests are capped). |
+
 Chunking uses `RAG_CHILD_CHUNK_SIZE` 350 / `RAG_CHILD_CHUNK_OVERLAP`
 50 / `RAG_PARENT_TARGET_SIZE` ~1200 counted in **word tokens** — a
 documented approximation (maximal `\w+` runs or single non-word
@@ -185,6 +206,16 @@ status, nullable pre-indexing fields, and job lease columns. Phase 3
 needed **no new migration**: `index_manifests` (version, collection,
 dimension, counts, status) plus `metadata_json` (fingerprint
 components, alias, validation, activation marker) covers versioning.
+Schema v3 (`chunks_fts5_lexical_index`, Phase 4A) adds an
+**external-content FTS5 table** `chunks_fts` over `chunks.text`
+(authoritative text stays only in `chunks`; the FTS index holds just
+inverted structures), backfills existing chunks via
+`VALUES('rebuild')`, and adds insert/delete/update-of-text sync
+triggers so reparse/retry can never leave stale entries. The
+migration never touches Qdrant. FTS5 availability is probed
+explicitly (`fts5_available`) — if a SQLite build lacks FTS5, the
+lexical leg degrades with a named error instead of silently
+full-scanning in Python.
 
 Repositories (`ragbot/storage/{documents,jobs,chats,catalog}.py`) own
 all SQL/transactions; services (`ragbot/ingestion/`) and route
@@ -206,6 +237,77 @@ commit and are reconciled on worker startup if interrupted; failed
 rebuilds are resumable and never disturb the serving collection;
 superseded collections are retained.
 
+## Retrieval (Phase 4A)
+
+`POST /api/v1/search` runs two legs against the **active** index and
+fuses them by reciprocal-rank fusion (RRF):
+
+```
+score(chunk) = Σ 1 / (RAG_RRF_RANK_CONSTANT + rank_leg)   (default k=60)
+```
+
+- **Dense leg** — the query is embedded verbatim (same serialization
+  as indexing), validated finite and dimension-equal to the active
+  manifest, and searched server-side via the validated collection
+  alias (the alias must point at the active collection, otherwise the
+  search refuses with `index_unavailable` rather than querying a
+  stale collection). Filters (`document_id`, `origin`) are applied
+  server-side; hits return ids/scores only — text comes from SQLite.
+- **Lexical leg** — FTS5 `MATCH` over `chunks_fts`. Raw user text is
+  tokenized and every token emitted as a quoted phrase, so quotes,
+  colons, parentheses, `AND`/`OR`/`NEAR` and `*` are literal text,
+  never FTS5 syntax. SQL enforces `ready` documents stamped with the
+  active index version, plus the same scope filters. BM25 order with
+  a rowid tiebreak.
+- **Fusion** — by `chunk_id`, accumulating both legs (raw dense and
+  BM25 scores are never normalized-and-added). Ordering is fused
+  score desc, then `chunk_id` — deterministic. Per-leg rank/score
+  diagnostics ride along on each evidence item.
+- **Revalidation** — every candidate is re-checked in SQLite
+  (document `ready`, chunk stamped with the active version, scope
+  re-applied). Qdrant payloads are never trusted for visibility, so
+  merging legs can never bypass filters or resurrect
+  queued/failed/awaiting documents.
+- **Parent-aware evidence** — items carry `E1…En` labels mapped to
+  stable chunk/document ids, filename/title, origin, section, page
+  range, and either child or (once per response) parent text; later
+  siblings of an included parent fall back to child text with
+  `parent_label` pointing at the item that carried the parent. The
+  token budget is the Phase 2 **word-token approximation** — an
+  honest sizing estimate, not exact Qwen/BGE tokenizer counts. It is
+  never silently exceeded: complete items are preferred, an
+  un-fittable first item is truncated on a token boundary and marked
+  `truncated`, and oversized parents fall back to their child chunk.
+  Missing page/section metadata stays `null`.
+- **Degradation is explicit** — a failed leg sets `degraded: true`
+  with bounded `dense_error`/`lexical_error` text while the other
+  leg still serves evidence; an empty leg is not a failure. No
+  active index → `503 index_unavailable`; fingerprint conflict →
+  `409 rebuild_required`. Retrieval is read-only (no alias/manifest/
+  vector mutation) and never requires `RAG_LLM_MODEL`.
+
+`document_ids` semantics: omitted = all ready documents; **empty
+list = validation error (never "all")**; unknown ids match nothing;
+duplicates collapse.
+
+Example:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "zephyrquill turbine", "origin": "uploaded", "limit": 6}'
+```
+
+Manual live verification (your machine, services already running;
+nothing is pulled or downloaded by the backend):
+
+```bash
+cd backend
+docker compose -f docker-compose.qdrant.yml up -d   # Qdrant on 127.0.0.1:6333
+ollama list                                          # confirm bge-m3 present (pull it yourself if wanted)
+uv run pytest -q -m integration                      # real FTS5 + Qdrant search + end-to-end (self-skips missing services)
+```
+
 ## Tests and checks
 
 Tests use temporary directories/databases and fake providers; no
@@ -218,8 +320,8 @@ collection/alias).
 
 ```bash
 cd backend
-uv run pytest -q                 # unit tests (incl. API/storage/indexing fakes); integration skips without servers
-uv run pytest -q -m integration  # opt-in: real Ollama (metadata + embed-if-model-present) and Qdrant round-trip
+uv run pytest -q                 # unit tests (incl. API/storage/indexing/retrieval fakes; real temp-SQLite FTS5); integration skips without servers
+uv run pytest -q -m integration  # opt-in: real Ollama (metadata + embed-if-model-present), Qdrant round-trip + search, end-to-end retrieval
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy ragbot

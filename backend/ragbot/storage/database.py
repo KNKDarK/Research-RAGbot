@@ -26,7 +26,7 @@ from pathlib import Path
 
 from ragbot.storage.migrations import apply_migrations, current_schema_version
 
-__all__ = ["Database", "utc_now_iso"]
+__all__ = ["Database", "fts5_available", "utc_now_iso"]
 
 _BUSY_TIMEOUT_MS = 5000
 
@@ -34,6 +34,23 @@ _BUSY_TIMEOUT_MS = 5000
 def utc_now_iso() -> str:
     """Current UTC time as an ISO-8601 string (stored in TEXT columns)."""
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def fts5_available(conn: sqlite3.Connection) -> bool:
+    """Probe FTS5 support without touching the database file.
+
+    Creates and immediately drops a *temporary* virtual table on this
+    connection. False when this SQLite build lacks FTS5 — lexical
+    retrieval must report that explicitly, never silently degrade to
+    scanning all chunks in Python. (Migration v3 also fails loudly at
+    startup on such builds.)
+    """
+    try:
+        conn.execute("CREATE VIRTUAL TABLE temp._fts5_probe USING fts5(x)")
+        conn.execute("DROP TABLE temp._fts5_probe")
+    except sqlite3.OperationalError:
+        return False
+    return True
 
 
 class Database:

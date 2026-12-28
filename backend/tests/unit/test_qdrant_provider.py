@@ -212,3 +212,72 @@ def test_server_error_carries_status() -> None:
     with pytest.raises(QdrantError, match="internal") as excinfo:
         client.list_collections()
     assert excinfo.value.status == 500
+
+
+def test_search_points_posts_vector_limit_and_filters() -> None:
+    def responder(method: str, url: str, payload: object):
+        assert method == "POST"
+        assert url.endswith("/collections/ragbot_chunks/points/search")
+        return 200, {
+            "result": [
+                {
+                    "id": "pt-1",
+                    "score": 0.91,
+                    "payload": {"chunk_id": "ch-1", "document_id": "d1"},
+                },
+                {"id": "pt-2", "score": 0.5, "payload": {"chunk_id": "ch-2"}},
+            ]
+        }
+
+    client, transport = _client(responder)
+    hits = client.search_points(
+        "ragbot_chunks",
+        [0.1, 0.2],
+        limit=30,
+        document_ids=["d1", "d2"],
+        origin="uploaded",
+    )
+    assert [hit.id for hit in hits] == ["pt-1", "pt-2"]
+    assert hits[0].score == 0.91
+    assert hits[0].payload["chunk_id"] == "ch-1"
+    _method, _url, payload = transport.requests[0]
+    assert payload["vector"] == [0.1, 0.2]
+    assert payload["limit"] == 30
+    assert payload["with_payload"] is True
+    assert payload["filter"] == {
+        "must": [
+            {"key": "document_id", "match": {"any": ["d1", "d2"]}},
+            {"key": "origin", "match": {"value": "uploaded"}},
+        ]
+    }
+
+
+def test_search_points_without_filters_omits_filter_block() -> None:
+    client, transport = _client(lambda m, u, p: (200, {"result": []}))
+    assert client.search_points("ragbot_chunks", [1.0], limit=5) == []
+    payload = transport.requests[0][2]
+    assert "filter" not in payload
+
+
+def test_search_points_rejects_bad_vector_and_limit() -> None:
+    client, _t = _client(lambda m, u, p: (200, {"result": []}))
+    with pytest.raises(ValueError, match="limit"):
+        client.search_points("ragbot_chunks", [1.0], limit=0)
+    with pytest.raises(ValueError, match="finite"):
+        client.search_points("ragbot_chunks", [math.nan], limit=5)
+    with pytest.raises(ValueError, match="finite"):
+        client.search_points("ragbot_chunks", [], limit=5)
+    with pytest.raises(ValueError, match="finite"):
+        client.search_points("ragbot_chunks", [True, 0.5], limit=5)
+
+
+def test_search_points_rejects_malformed_hit() -> None:
+    client, _t = _client(
+        lambda m, u, p: (200, {"result": [{"id": "pt-1", "score": "high"}]})
+    )
+    with pytest.raises(QdrantError, match="malformed"):
+        client.search_points("ragbot_chunks", [1.0], limit=5)
+
+    no_result, _t2 = _client(lambda m, u, p: (200, {"status": "ok"}))
+    with pytest.raises(QdrantError, match="no result list"):
+        no_result.search_points("ragbot_chunks", [1.0], limit=5)

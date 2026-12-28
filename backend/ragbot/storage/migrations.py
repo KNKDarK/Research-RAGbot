@@ -323,6 +323,39 @@ CREATE UNIQUE INDEX uq_jobs_one_active_per_document
                      'embedding', 'indexing');
 """
 
+_FTS5_LEXICAL_SCHEMA = """
+-- Phase 4A lexical index: FTS5 external-content table over chunks.text.
+-- External content means the FTS5 index stores only inverted-index
+-- structures; the authoritative text stays solely in `chunks` (never
+-- duplicated here, never copied into Qdrant). content_rowid='rowid'
+-- joins FTS hits back to chunks.rowid; chunk ids are fetched from the
+-- chunks table itself and remain the stable join key for retrieval.
+CREATE VIRTUAL TABLE chunks_fts USING fts5(
+    text,
+    content='chunks',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 1'
+);
+INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');
+
+CREATE TRIGGER chunks_fts_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, text) VALUES (new.rowid, new.text);
+END;
+
+CREATE TRIGGER chunks_fts_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text)
+    VALUES('delete', old.rowid, old.text);
+END;
+
+CREATE TRIGGER chunks_fts_au AFTER UPDATE OF text ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text)
+    VALUES('delete', old.rowid, old.text);
+    INSERT INTO chunks_fts(rowid, text) VALUES (new.rowid, new.text);
+END;
+
+CREATE INDEX idx_chunks_index_version ON chunks(index_version);
+"""
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(version=1, name="initial_schema", sql=_INITIAL_SCHEMA),
     Migration(
@@ -331,6 +364,7 @@ MIGRATIONS: tuple[Migration, ...] = (
         sql=_AWAITING_INDEXING_SCHEMA,
         requires_foreign_keys_off=True,
     ),
+    Migration(version=3, name="chunks_fts5_lexical_index", sql=_FTS5_LEXICAL_SCHEMA),
 )
 
 

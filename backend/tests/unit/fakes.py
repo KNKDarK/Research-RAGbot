@@ -14,7 +14,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ragbot.providers.ollama import OllamaUnavailable
-from ragbot.providers.qdrant import CollectionInfo, QdrantError, VectorPoint
+from ragbot.providers.qdrant import (
+    CollectionInfo,
+    QdrantError,
+    QdrantUnavailable,
+    ScoredPoint,
+    VectorPoint,
+)
 
 
 def _deterministic_vector(text: str, dimension: int) -> list[float]:
@@ -89,6 +95,8 @@ class FakeVectorIndex:
         self.aliases: dict[str, str] = {}
         self.upsert_calls: list[tuple[str, list[VectorPoint]]] = []
         self.fail_upsert_calls: dict[int, BaseException] = {}
+        self.search_calls: list[tuple[str, list[float], dict[str, Any]]] = []
+        self.fail_search_calls: dict[int, BaseException] = {}
         self.drop_upserts = False
 
     # -- inspection ---------------------------------------------------------------
@@ -185,6 +193,56 @@ class FakeVectorIndex:
                 continue
             count += 1
         return count
+
+    def search_points(
+        self,
+        collection_name: str,
+        vector: Sequence[float],
+        *,
+        limit: int = 10,
+        document_ids: Sequence[str] | None = None,
+        origin: str | None = None,
+    ) -> list[ScoredPoint]:
+        """In-memory cosine search with the same semantics as the client."""
+        if not self.available:
+            raise QdrantUnavailable("fake vector index is unavailable")
+        call_number = len(self.search_calls) + 1
+        self.search_calls.append(
+            (
+                collection_name,
+                [float(value) for value in vector],
+                {"limit": limit, "document_ids": document_ids, "origin": origin},
+            )
+        )
+        failure = self.fail_search_calls.get(call_number)
+        if failure is not None:
+            raise failure
+        target = self.aliases.get(collection_name, collection_name)
+        entry = self.collections.get(target)
+        if entry is None:
+            raise QdrantError(f"collection {collection_name!r} not found", status=404)
+        query = [float(value) for value in vector]
+        if len(query) != entry["dimension"]:
+            raise QdrantError(
+                "query vector dimension does not match collection", status=400
+            )
+        query_norm = math.sqrt(sum(value * value for value in query)) or 1.0
+        scored: list[ScoredPoint] = []
+        for point in entry["points"].values():
+            if document_ids and point.payload.get("document_id") not in document_ids:
+                continue
+            if origin is not None and point.payload.get("origin") != origin:
+                continue
+            vector_values = [float(value) for value in point.vector]
+            point_norm = math.sqrt(sum(v * v for v in vector_values)) or 1.0
+            similarity = sum(
+                q * v for q, v in zip(query, vector_values, strict=True)
+            ) / (query_norm * point_norm)
+            scored.append(
+                ScoredPoint(id=point.id, score=similarity, payload=dict(point.payload))
+            )
+        scored.sort(key=lambda hit: (-hit.score, hit.id))
+        return scored[:limit]
 
     def points_in(self, collection_name: str) -> dict[str, VectorPoint]:
         entry = self.collections.get(collection_name)

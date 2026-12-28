@@ -30,7 +30,12 @@ from ragbot import __version__
 from ragbot.api.documents import router as documents_router
 from ragbot.api.health import router as health_router
 from ragbot.api.indexing import router as indexing_router
+from ragbot.api.search import SearchApiError
+from ragbot.api.search import router as search_router
 from ragbot.config import Settings
+from ragbot.providers.ollama import OllamaClient
+from ragbot.providers.qdrant import QdrantVectorIndex
+from ragbot.retrieval.service import RetrievalService
 from ragbot.storage.database import Database
 
 __all__ = ["app", "configure_logging", "create_app"]
@@ -81,6 +86,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime_dir=settings.resolved_runtime_dir,
     )
     app.state.database = database
+    app.state.retrieval_service = RetrievalService(
+        database,
+        settings,
+        OllamaClient(settings, timeout=settings.embedding_timeout_seconds),
+        QdrantVectorIndex(settings, timeout=settings.qdrant_timeout_seconds),
+    )
     app.state.ready = True
     logger.info(
         "backend started (sqlite database_name=%s schema_version=%s)",
@@ -91,6 +102,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         app.state.ready = False
+        app.state.retrieval_service = None
         app.state.database = None
         database.close()
         logger.info("backend stopped")
@@ -108,6 +120,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = resolved
     app.state.database = None
+    app.state.retrieval_service = None
     app.state.ready = False
 
     @app.middleware("http")
@@ -142,6 +155,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
         )
 
+    @app.exception_handler(SearchApiError)
+    async def search_api_error_handler(
+        request: Request, exc: SearchApiError
+    ) -> JSONResponse:
+        details = {"hint": exc.hint} if exc.hint else None
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_error_body(exc.code, exc.message, details=details),
+        )
+
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(
         request: Request, exc: Exception
@@ -155,6 +178,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health_router)
     app.include_router(documents_router)
     app.include_router(indexing_router)
+    app.include_router(search_router)
     return app
 
 

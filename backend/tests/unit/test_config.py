@@ -287,3 +287,49 @@ def test_indexing_settings_defaults_and_env_overrides() -> None:
 def test_invalid_indexing_settings_rejected(env: dict[str, str], match: str) -> None:
     with pytest.raises(ConfigurationError, match=match):
         Settings.from_env(env)
+
+
+def test_retrieval_defaults() -> None:
+    settings = Settings.from_env({})
+    assert settings.dense_candidates == 30
+    assert settings.lexical_candidates == 30
+    assert settings.final_evidence_blocks == 6
+    assert settings.evidence_token_budget == 4500
+    assert settings.rrf_rank_constant == 60
+    assert settings.retrieval_max_results == 25
+
+
+def test_retrieval_settings_from_env() -> None:
+    settings = Settings.from_env(
+        {
+            "RAG_DENSE_CANDIDATES": "12",
+            "RAG_LEXICAL_CANDIDATES": "9",
+            "RAG_FINAL_EVIDENCE_BLOCKS": "4",
+            "RAG_EVIDENCE_TOKEN_BUDGET": "900",
+            "RAG_RRF_RANK_CONSTANT": "10",
+            "RAG_RETRIEVAL_MAX_RESULTS": "40",
+        }
+    )
+    assert settings.dense_candidates == 12
+    assert settings.lexical_candidates == 9
+    assert settings.final_evidence_blocks == 4
+    assert settings.evidence_token_budget == 900
+    assert settings.rrf_rank_constant == 10
+    assert settings.retrieval_max_results == 40
+
+
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({"RAG_DENSE_CANDIDATES": "0"}, "dense_candidates"),
+        ({"RAG_LEXICAL_CANDIDATES": "-1"}, "lexical_candidates"),
+        ({"RAG_FINAL_EVIDENCE_BLOCKS": "0"}, "final_evidence_blocks"),
+        ({"RAG_EVIDENCE_TOKEN_BUDGET": "0"}, "evidence_token_budget"),
+        ({"RAG_RRF_RANK_CONSTANT": "0"}, "rrf_rank_constant"),
+        ({"RAG_RETRIEVAL_MAX_RESULTS": "0"}, "retrieval_max_results"),
+        ({"RAG_RETRIEVAL_MAX_RESULTS": "101"}, "retrieval_max_results must be <="),
+    ],
+)
+def test_invalid_retrieval_settings_rejected(env: dict[str, str], match: str) -> None:
+    with pytest.raises(ConfigurationError, match=match):
+        Settings.from_env(env)

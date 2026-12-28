@@ -33,6 +33,7 @@ from ragbot.ingestion.indexing import build_components
 from ragbot.providers.ollama import OllamaClient
 from ragbot.providers.qdrant import QdrantError, QdrantVectorIndex
 from ragbot.storage.catalog import IndexManifestRepository
+from ragbot.storage.database import fts5_available
 from ragbot.storage.records import IndexManifestStatus
 
 __all__ = ["HealthResponse", "ReadinessResponse", "router"]
@@ -153,6 +154,24 @@ def _index_capability(
     return DependencyStatus(status="ready", index_version=active.index_version)
 
 
+def _retrieval_capability(request: Request) -> DependencyStatus:
+    """FTS5 lexical capability (Phase 4A); dense needs the index too."""
+    database: Any = getattr(request.app.state, "database", None)
+    if database is None:
+        return DependencyStatus(status="not_initialized")
+    try:
+        with database.connection() as conn:
+            fts_ready = fts5_available(conn)
+    except Exception:  # noqa: BLE001 - capability probe must not fail readiness
+        return DependencyStatus(status="unavailable", detail="sqlite probe failed")
+    if not fts_ready:
+        return DependencyStatus(
+            status="unavailable",
+            detail="SQLite build lacks FTS5; lexical retrieval unavailable",
+        )
+    return DependencyStatus(status="ready", detail="fts5")
+
+
 @router.get("/ready", response_model=ReadinessResponse)
 def readiness(request: Request) -> JSONResponse:
     database: Any = getattr(request.app.state, "database", None)
@@ -165,6 +184,7 @@ def readiness(request: Request) -> JSONResponse:
                 "ollama": DependencyStatus(status="not_initialized"),
                 "qdrant": DependencyStatus(status="not_initialized"),
                 "index": DependencyStatus(status="not_initialized"),
+                "retrieval": DependencyStatus(status="not_initialized"),
             },
         )
         return JSONResponse(status_code=503, content=body.model_dump())
@@ -187,6 +207,7 @@ def readiness(request: Request) -> JSONResponse:
             "index": _index_capability(
                 request, ollama_up=ollama_up, qdrant_up=qdrant_up
             ),
+            "retrieval": _retrieval_capability(request),
         },
     )
     return JSONResponse(

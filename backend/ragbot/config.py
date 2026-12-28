@@ -98,6 +98,10 @@ class Settings:
     rerank_candidates: int = 20
     final_evidence_blocks: int = 6
     evidence_token_budget: int = 4500
+    # Phase 4A hybrid retrieval: RRF rank constant and the conservative
+    # server-side cap on evidence items returned per search.
+    rrf_rank_constant: int = 60
+    retrieval_max_results: int = 25
     max_subquestions: int = 3
     generation_slots: int = 1
     ingestion_workers: int = 1
@@ -234,6 +238,7 @@ class Settings:
             "rerank_candidates",
             "final_evidence_blocks",
             "evidence_token_budget",
+            "rrf_rank_constant",
             "max_subquestions",
             "generation_slots",
             "ingestion_workers",
@@ -243,6 +248,12 @@ class Settings:
             "indexing_max_attempts",
         ):
             _require_positive(field_name, getattr(self, field_name))
+        _require_positive("retrieval_max_results", self.retrieval_max_results)
+        if self.retrieval_max_results > 100:
+            raise ConfigurationError(
+                "retrieval_max_results must be <= 100 (conservative server cap), "
+                f"got {self.retrieval_max_results}"
+            )
         for field_name in ("embedding_batch_size", "qdrant_upsert_batch_size"):
             batch = getattr(self, field_name)
             _require_positive(field_name, batch)
@@ -446,6 +457,8 @@ class Settings:
             rerank_candidates=get_int("RAG_RERANK_CANDIDATES", 20),
             final_evidence_blocks=get_int("RAG_FINAL_EVIDENCE_BLOCKS", 6),
             evidence_token_budget=get_int("RAG_EVIDENCE_TOKEN_BUDGET", 4500),
+            rrf_rank_constant=get_int("RAG_RRF_RANK_CONSTANT", 60),
+            retrieval_max_results=get_int("RAG_RETRIEVAL_MAX_RESULTS", 25),
             max_subquestions=get_int("RAG_MAX_SUBQUESTIONS", 3),
             generation_slots=get_int("RAG_GENERATION_SLOTS", 1),
             ingestion_workers=get_int("RAG_INGESTION_WORKERS", 1),

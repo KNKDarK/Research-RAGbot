@@ -16,6 +16,7 @@ from ragbot.providers.qdrant import (
     QdrantError,
     QdrantUnavailable,
     QdrantVectorIndex,
+    ScoredPoint,
     VectorIndexProvider,
     VectorPoint,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "QdrantError",
     "QdrantUnavailable",
     "QdrantVectorIndex",
+    "ScoredPoint",
     "VectorIndexProvider",
     "VectorPoint",
     "invoke_with_retry",

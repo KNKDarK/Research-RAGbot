@@ -587,6 +587,78 @@ class DocumentRepository:
             ).fetchone()[0]
         return int(parents), int(chunks)
 
+    def get_parent_section(self, parent_id: str) -> ParentSectionRecord | None:
+        with self._database.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM parent_sections WHERE id = ?", (parent_id,)
+            ).fetchone()
+        return ParentSectionRecord.from_row(row) if row is not None else None
+
+    def get_chunks_by_ids(self, chunk_ids: Sequence[str]) -> dict[str, ChunkRecord]:
+        """Fetch chunks by id (bounded IN lookup for retrieval joining)."""
+        unique = list(dict.fromkeys(chunk_ids))
+        if not unique:
+            return {}
+        if len(unique) > 1000:
+            raise ValueError("get_chunks_by_ids accepts at most 1000 ids")
+        placeholders = ", ".join("?" for _ in unique)
+        with self._database.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM chunks WHERE id IN ({placeholders})", unique
+            ).fetchall()
+        return {row["id"]: ChunkRecord.from_row(row) for row in rows}
+
+    def lexical_search(
+        self,
+        match_query: str,
+        *,
+        index_version: str,
+        document_ids: Sequence[str] | None = None,
+        origin: DocumentOrigin | str | None = None,
+        limit: int = 30,
+    ) -> list[tuple[str, float]]:
+        """BM25-ranked ``(chunk_id, score)`` hits over the FTS5 index.
+
+        ``match_query`` must be a safely-quoted FTS5 MATCH expression
+        built by the retrieval layer from raw user text — never raw
+        user input. Visibility is enforced in SQL: only chunks of
+        ``ready`` documents stamped with ``index_version`` can hit,
+        optionally narrowed by document ids (empty list matches
+        nothing — it never broadens scope) and origin. Best rank
+        first; ``chunks_fts.rowid`` is the deterministic tiebreak.
+        """
+        if not match_query.strip() or limit <= 0:
+            return []
+        if document_ids is not None and len(document_ids) == 0:
+            return []
+        clauses = [
+            "chunks_fts MATCH ?",
+            "documents.status = 'ready'",
+            "chunks.index_version = ?",
+        ]
+        params: list[object] = [match_query, index_version]
+        if document_ids:
+            unique_ids = list(dict.fromkeys(document_ids))
+            clauses.append(
+                f"chunks.document_id IN ({', '.join('?' for _ in unique_ids)})"
+            )
+            params.extend(unique_ids)
+        if origin is not None:
+            clauses.append("chunks.origin = ?")
+            params.append(DocumentOrigin(origin).value)
+        params.append(limit)
+        with self._database.connection() as conn:
+            rows = conn.execute(
+                "SELECT chunks.id AS chunk_id, bm25(chunks_fts) AS score "
+                "FROM chunks_fts "
+                "JOIN chunks ON chunks.rowid = chunks_fts.rowid "
+                "JOIN documents ON documents.id = chunks.document_id "
+                f"WHERE {' AND '.join(clauses)} "
+                "ORDER BY score, chunks_fts.rowid LIMIT ?",
+                params,
+            ).fetchall()
+        return [(str(row["chunk_id"]), float(row["score"])) for row in rows]
+
     # -- internals ------------------------------------------------------------
 
     def _insert_document(
