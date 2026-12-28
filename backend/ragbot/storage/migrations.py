@@ -356,6 +356,41 @@ END;
 CREATE INDEX idx_chunks_index_version ON chunks(index_version);
 """
 
+_GENERATION_REQUESTS_SCHEMA = """
+-- Phase 4B: durable generation requests (idempotency + crash
+-- reconciliation) and a terminal status on assistant messages.
+-- generation_requests is the lifecycle source of truth; the
+-- messages.status denormalization mirrors it for assistant rows
+-- (NULL for user/system/legacy rows).
+ALTER TABLE messages ADD COLUMN status TEXT
+    CHECK (status IS NULL OR status IN
+        ('completed', 'cancelled', 'failed', 'interrupted'));
+
+CREATE TABLE generation_requests (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    client_request_id TEXT NOT NULL,
+    user_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+    assistant_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+    query TEXT NOT NULL,
+    document_ids_json TEXT,
+    origin TEXT,
+    evidence_limit INTEGER,
+    status TEXT NOT NULL DEFAULT 'running' CHECK (status IN
+        ('running', 'completed', 'cancelled', 'failed', 'interrupted')),
+    model TEXT,
+    error_message TEXT,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    finished_at TEXT,
+    UNIQUE (chat_id, client_request_id)
+);
+
+CREATE INDEX idx_generation_requests_chat
+    ON generation_requests(chat_id, created_at);
+"""
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(version=1, name="initial_schema", sql=_INITIAL_SCHEMA),
     Migration(
@@ -365,6 +400,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         requires_foreign_keys_off=True,
     ),
     Migration(version=3, name="chunks_fts5_lexical_index", sql=_FTS5_LEXICAL_SCHEMA),
+    Migration(
+        version=4,
+        name="generation_requests_and_message_status",
+        sql=_GENERATION_REQUESTS_SCHEMA,
+    ),
 )
 
 

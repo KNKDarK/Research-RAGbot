@@ -13,6 +13,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ragbot.providers.base import GenerationChunk
 from ragbot.providers.ollama import OllamaUnavailable
 from ragbot.providers.qdrant import (
     CollectionInfo,
@@ -258,3 +259,51 @@ class FakeVectorIndex:
 
     def set_alias(self, alias_name: str, collection_name: str) -> None:
         self.aliases[alias_name] = collection_name
+
+
+class FakeGenerationProvider:
+    """GenerationProvider double with a scripted fragment sequence.
+
+    Script items are either text fragments (yielded in order) or
+    exception instances (raised at that point). ``gate``, when given,
+    is waited on before the fragment that follows it in ``script`` —
+    used to hold a stream open deterministically in concurrency and
+    cancellation tests. ``closed`` records that the stream generator
+    was closed/exhausted (its ``finally`` ran).
+    """
+
+    def __init__(
+        self,
+        script: list[str | BaseException] | None = None,
+        *,
+        info: dict[str, object] | None = None,
+    ) -> None:
+        self.script: list[str | BaseException] = (
+            list(script) if script is not None else ["fake answer"]
+        )
+        self.info: dict[str, object] = info or {"eval_count": 7}
+        self.prompts: list[str] = []
+        self.calls = 0
+        self.closed = False
+        self.gate = None  # threading.Event | None, set by tests
+
+    def generate(self, prompt: str) -> str:
+        return "".join(self._generate_stream(prompt, record=False))
+
+    def generate_stream(self, prompt: str):  # type: ignore[no-untyped-def]
+        yield from self._generate_stream(prompt, record=True)
+
+    def _generate_stream(self, prompt: str, *, record: bool):  # type: ignore[no-untyped-def]
+        if record:
+            self.calls += 1
+            self.prompts.append(prompt)
+        try:
+            for item in self.script:
+                if isinstance(item, BaseException):
+                    raise item
+                if self.gate is not None:
+                    self.gate.wait(timeout=10)
+                yield GenerationChunk(text=item)
+            yield GenerationChunk(text="", done=True, info=dict(self.info))
+        finally:
+            self.closed = True

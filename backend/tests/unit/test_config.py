@@ -333,3 +333,39 @@ def test_retrieval_settings_from_env() -> None:
 def test_invalid_retrieval_settings_rejected(env: dict[str, str], match: str) -> None:
     with pytest.raises(ConfigurationError, match=match):
         Settings.from_env(env)
+
+
+def test_generation_defaults() -> None:
+    settings = Settings.from_env({})
+    assert settings.generation_slots == 1
+    assert settings.generation_timeout_seconds == 120.0
+    assert settings.num_ctx == 8192
+    assert settings.num_predict == 1024
+    assert settings.temperature == 0.1
+    # Generation config stays optional for startup/indexing/search.
+    assert settings.llm_model is None
+
+
+def test_generation_settings_from_env() -> None:
+    settings = Settings.from_env(
+        {
+            "RAG_GENERATION_SLOTS": "3",
+            "RAG_GENERATION_TIMEOUT_SECONDS": "45",
+        }
+    )
+    assert settings.generation_slots == 3
+    assert settings.generation_timeout_seconds == 45.0
+
+
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({"RAG_GENERATION_SLOTS": "0"}, "generation_slots"),
+        ({"RAG_GENERATION_SLOTS": "9"}, "generation_slots must be <="),
+        ({"RAG_GENERATION_TIMEOUT_SECONDS": "0"}, "generation_timeout_seconds"),
+        ({"RAG_GENERATION_TIMEOUT_SECONDS": "-5"}, "generation_timeout_seconds"),
+    ],
+)
+def test_invalid_generation_settings_rejected(env: dict[str, str], match: str) -> None:
+    with pytest.raises(ConfigurationError, match=match):
+        Settings.from_env(env)

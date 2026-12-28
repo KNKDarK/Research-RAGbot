@@ -177,7 +177,7 @@ def _v2_database(tmp_path: Path) -> Database:
 
 def test_v2_to_v3_migration_backfills_fts5_and_keeps_data(tmp_path: Path) -> None:
     database = _v2_database(tmp_path)
-    assert database.initialize() == 3
+    assert database.initialize() == 4  # v3 backfill applied (v4 also runs)
     with database.connection() as conn:
         assert fts5_available(conn)
         hits = conn.execute(

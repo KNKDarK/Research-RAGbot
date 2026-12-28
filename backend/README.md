@@ -1,4 +1,4 @@
-# Backend (target v1) — Phases 1–4A
+# Backend (target v1) — Phases 1–4B
 
 Local-first FastAPI backend for the RAG research assistant. **Phase 1**
 built the foundation: typed configuration, authoritative SQLite storage
@@ -19,13 +19,20 @@ generation): `POST /api/v1/search` fuses Qdrant dense candidates with
 SQLite FTS5 lexical candidates via reciprocal-rank fusion,
 revalidates every candidate against authoritative SQLite state, and
 returns bounded evidence blocks labelled `E1…En` mapped to stable
-chunk/document ids — ready for Phase 4B cited generation.
+chunk/document ids — ready for Phase 4B cited generation. **Phase
+4B connects retrieval to the exact configured Ollama model:** chats
+persist durably, answers stream over SSE from grounded evidence only,
+citations are backend-validated against the evidence supplied for
+that answer, and terminal states (completed/cancelled/failed/
+interrupted) are persisted honestly. No evidence → the model is not
+called and a deterministic insufficient-evidence answer is stored.
 
-Explicitly **not yet** (later roadmap phases): LLM answer generation,
-chat/streaming, reranking, React/Tauri UI, multi-paper reasoning, and
-GPU adaptation. The Ollama generation client exists but is unused by
-the app (`RAG_LLM_MODEL` is not required for indexing, retrieval, or
-startup). The legacy Streamlit
+Explicitly **not yet** (later roadmap phases): reranking, query
+rewriting/follow-up handling (questions are answered standalone
+against persistent history), chat streaming beyond SSE, React/Tauri
+UI, multi-paper reasoning, and GPU adaptation. `RAG_LLM_MODEL` is
+required **only** for generation; startup, import, indexing, and
+search work without it. The legacy Streamlit
 application (`../app.py`, `../engine.py`, `../requirements.txt`) is
 untouched; ChromaDB, if present locally, remains a legacy backup only —
 its vectors are never reused with BGE-M3.
@@ -109,13 +116,20 @@ Endpoints:
 | Route | Meaning |
 |---|---|
 | `GET /api/v1/health` | Process liveness only — touches no dependency, never probes. |
-| `GET /api/v1/health/ready` | Dependency readiness. `200` when SQLite is initialized+migrated (indexing/retrieval degradation is reported per-dependency, not fatal). Ollama/Qdrant are probed live; the `index` capability reports `ready`/`unavailable`/`not_configured`/`not_initialized`/`rebuild_required`; the `retrieval` capability probes SQLite FTS5 availability explicitly. |
+| `GET /api/v1/health/ready` | Dependency readiness. `200` when SQLite is initialized+migrated (indexing/retrieval degradation is reported per-dependency, not fatal). Ollama/Qdrant are probed live; the `index` capability reports `ready`/`unavailable`/`not_configured`/`not_initialized`/`rebuild_required`; the `retrieval` capability probes SQLite FTS5 availability explicitly; the `generation` capability reports `not_configured`/`ready`/`unavailable`/`model_not_installed` for the exact `RAG_LLM_MODEL` tag. |
 | `POST /api/v1/search` | Hybrid retrieval (Phase 4A). Body: `query` (required, non-empty), optional `document_ids`, `origin` (`preloaded`/`uploaded`), `limit`. Returns bounded parent-aware evidence labelled `E1…En` with chunk/document mapping, applied scope, diagnostics, and timing. Read-only; never requires `RAG_LLM_MODEL`. Errors: `422 validation_error`, `409 rebuild_required`, `503 index_unavailable`/`service_not_ready`/`retrieval_unavailable`. |
 | `POST /api/v1/documents/import` | Multipart import (`file` required; `origin` default `uploaded`, `collection_id` default `default`). `201` new / `200` exact duplicate. Unsafe names/extensions → `422`. |
 | `GET /api/v1/documents` | List documents (`collection_id`, `status`, `limit` filters). |
 | `GET /api/v1/documents/{id}` | Document detail with **measured** parent/chunk counts and embedding/index versions once indexed. |
 | `GET /api/v1/documents/{id}/jobs` | Ingestion jobs for a document, newest first. |
 | `GET /api/v1/ingestion-jobs/{id}` | One job's durable status (attempts, error, timestamps, measured counts). |
+| `POST /api/v1/chats` | Create a chat (`title` optional). `201`. |
+| `GET /api/v1/chats` | List chats (newest activity first; `limit`/`offset`). |
+| `GET /api/v1/chats/{id}` | Chat detail with messages; citations resolved from SQLite at read time. `404` unknown chat. |
+| `GET /api/v1/chats/{id}/messages` | Paged message history (`limit`/`offset`). |
+| `POST /api/v1/chat/stream` | SSE answer stream. Body: `chat_id`, `query`, `client_request_id` (required idempotency key), optional `document_ids`/`origin`/`limit` (same scope semantics as search). Events: `status` → `evidence` → `token`* → `done`\|`cancelled`\|`error`. Pre-stream failures use the HTTP envelope (`409 generation_not_configured`, `503 generation_busy`/`index_unavailable`, `409 rebuild_required`, `404 chat_not_found`). |
+| `POST /api/v1/chats/{id}/cancel` | Cooperative cancellation by `request_id` (from the stream's first events/done). `404` unknown request. |
+| `GET /api/v1/evidence/{chunk_id}` | Authoritative evidence detail for inspection: child text, bounded parent text, filename/title, origin, section, pages, parser/index metadata. `ready` documents only, else `404`; never file paths. |
 | `GET /api/v1/index/status` | Active index version/collection/alias, embedding model + dimension, measured counts, `config_matches`, `rebuild_required`, maintenance mode, Qdrant reachability. Read-only; `503` only when the database is uninitialized. |
 
 All errors use one envelope:
@@ -123,7 +137,11 @@ All errors use one envelope:
 (codes: `not_found`, `validation_error`, `http_error`,
 `internal_error`, plus search-specific `rebuild_required`,
 `index_unavailable`, `service_not_ready`, `retrieval_unavailable`,
-with an actionable `details.hint` where relevant). Every response
+and generation-specific `generation_not_configured`,
+`generation_busy`, `generation_unavailable`, `chat_not_found`,
+`client_request_id_conflict`, `request_in_progress`,
+`generation_request_not_found`, `evidence_not_found`, with an
+actionable `details.hint` where relevant). Every response
 carries an `X-Request-ID` header
 (inbound value preserved, otherwise generated). Logs are one JSON
 object per line on stdout (`timestamp`, `level`, `logger`, `message`).
@@ -181,6 +199,10 @@ Retrieval settings (Phase 4A):
 | `RAG_EVIDENCE_TOKEN_BUDGET` | `4500` | Word-token budget for evidence text (approximation — see below). |
 | `RAG_RRF_RANK_CONSTANT` | `60` | Reciprocal-rank fusion constant k (must be > 0). |
 | `RAG_RETRIEVAL_MAX_RESULTS` | `25` | Server-side cap on evidence items (1..100; larger requests are capped). |
+| `RAG_LLM_MODEL` | *(unset)* | Exact installed generation-model tag (`ollama list`). Never defaulted/invented/pulled; required only for chat answers. |
+| `RAG_GENERATION_TIMEOUT_SECONDS` | `120` | Generation request/stream timeout (> 0). |
+| `RAG_GENERATION_SLOTS` | `1` | Concurrent streamed answers in this process (1..8); excess → `503 generation_busy`. |
+| `RAG_NUM_CTX` / `RAG_NUM_PREDICT` / `RAG_TEMPERATURE` | `8192` / `1024` / `0.1` | Ollama generation options. |
 
 Chunking uses `RAG_CHILD_CHUNK_SIZE` 350 / `RAG_CHILD_CHUNK_OVERLAP`
 50 / `RAG_PARENT_TARGET_SIZE` ~1200 counted in **word tokens** — a
@@ -206,7 +228,12 @@ status, nullable pre-indexing fields, and job lease columns. Phase 3
 needed **no new migration**: `index_manifests` (version, collection,
 dimension, counts, status) plus `metadata_json` (fingerprint
 components, alias, validation, activation marker) covers versioning.
-Schema v3 (`chunks_fts5_lexical_index`, Phase 4A) adds an
+Schema v4 (`generation_requests_and_message_status`, Phase 4B)
+adds the durable `generation_requests` table (idempotency key
+`UNIQUE(chat_id, client_request_id)`, lifecycle
+`running → completed|cancelled|failed|interrupted`) and a terminal
+`status` column on `messages` (assistant rows only). Schema v3
+(`chunks_fts5_lexical_index`, Phase 4A) adds an
 **external-content FTS5 table** `chunks_fts` over `chunks.text`
 (authoritative text stays only in `chunks`; the FTS index holds just
 inverted structures), backfills existing chunks via
@@ -321,7 +348,7 @@ collection/alias).
 ```bash
 cd backend
 uv run pytest -q                 # unit tests (incl. API/storage/indexing/retrieval fakes; real temp-SQLite FTS5); integration skips without servers
-uv run pytest -q -m integration  # opt-in: real Ollama (metadata + embed-if-model-present), Qdrant round-trip + search, end-to-end retrieval
+uv run pytest -q -m integration  # opt-in: real Ollama (metadata + embed/stream-if-installed), Qdrant round-trip/search, end-to-end retrieval + generation
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy ragbot

@@ -7,8 +7,9 @@ faking a provider in tests does not touch application logic.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -28,12 +29,37 @@ class EmbeddingProvider(Protocol):
         """
 
 
+@dataclass(frozen=True)
+class GenerationChunk:
+    """One streamed generation fragment.
+
+    ``text`` is an exact provider fragment (never padded with added
+    whitespace). The chunk with ``done=True`` is the terminal record;
+    ``info`` carries provider-reported metadata from that record
+    (durations/counts) when the provider supplied it — values are
+    passed through, never fabricated. Reasoning/thinking fields, if a
+    provider emits them, are NOT part of ``text``.
+    """
+
+    text: str
+    done: bool = False
+    info: Mapping[str, Any] = field(default_factory=dict)
+
+
 @runtime_checkable
 class GenerationProvider(Protocol):
     """Produces a single completion for a prompt (non-streaming)."""
 
     def generate(self, prompt: str) -> str:
         """Return the model's completion for ``prompt``."""
+        ...
+
+    def generate_stream(self, prompt: str) -> Iterator[GenerationChunk]:
+        """Yield completion fragments in order; last chunk has done=True.
+
+        Closing the returned iterator early must release the
+        underlying provider response (cancellation contract).
+        """
         ...
 
 

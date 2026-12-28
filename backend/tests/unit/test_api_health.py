@@ -9,6 +9,7 @@ unreachable), never as ready from configuration alone.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from fastapi import Request
@@ -66,7 +67,7 @@ def test_readiness_after_lifespan_reports_sqlite_only(
         assert body["status"] == "ready"
         sqlite_dep = body["dependencies"]["sqlite"]
         assert sqlite_dep["status"] == "ready"
-        assert sqlite_dep["schema_version"] == 3
+        assert sqlite_dep["schema_version"] == 4
         assert sqlite_dep["database_name"] == "ragbot.sqlite3"
         # Probed, unreachable here: reported honestly as unavailable,
         # never as ready from configuration alone. Overall readiness
@@ -142,3 +143,63 @@ def test_startup_shutdown_twice_against_same_database(tmp_path: Path) -> None:
         app = create_app(settings)
         with TestClient(app) as client:
             assert client.get("/api/v1/health/ready").status_code == 200
+
+
+def _generation_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **env: str
+) -> str:
+    import ragbot.api.health as health_module
+
+    settings = Settings.from_env({"RAG_APP_DATA_DIR": str(tmp_path / "appdata"), **env})
+    return health_module._generation_capability(settings).status
+
+
+class _FakeCatalogClient:
+    """OllamaClient stand-in for generation-capability probes."""
+
+    available: ClassVar[bool] = True
+    installed: ClassVar[list[str]] = []
+
+    def __init__(self, settings: Settings, timeout: float) -> None:
+        pass
+
+    def is_available(self) -> bool:
+        return self.available
+
+    def is_model_available(self, model: str) -> bool:
+        return model in self.installed
+
+
+def test_generation_capability_not_configured_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ragbot.api.health as health_module
+
+    def boom(settings: Settings, timeout: float) -> None:
+        raise AssertionError("must not contact Ollama when unconfigured")
+
+    monkeypatch.setattr(health_module, "OllamaClient", boom)
+    assert _generation_status(tmp_path, monkeypatch) == "not_configured"
+
+
+def test_generation_capability_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ragbot.api.health as health_module
+
+    monkeypatch.setattr(health_module, "OllamaClient", _FakeCatalogClient)
+    env = {"RAG_LLM_MODEL": "fake-qwen:2b"}
+
+    _FakeCatalogClient.available = False
+    assert _generation_status(tmp_path, monkeypatch, **env) == "unavailable"
+
+    _FakeCatalogClient.available = True
+    _FakeCatalogClient.installed = []
+    assert _generation_status(tmp_path, monkeypatch, **env) == "model_not_installed"
+
+    _FakeCatalogClient.installed = ["fake-qwen:2b"]
+    assert _generation_status(tmp_path, monkeypatch, **env) == "ready"
+
+    # Exact-tag semantics: a different tag is not "installed".
+    _FakeCatalogClient.installed = ["fake-qwen:2b-extra"]
+    assert _generation_status(tmp_path, monkeypatch, **env) == "model_not_installed"

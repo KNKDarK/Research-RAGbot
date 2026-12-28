@@ -30,7 +30,7 @@ from pydantic import BaseModel
 
 from ragbot.config import Settings
 from ragbot.ingestion.indexing import build_components
-from ragbot.providers.ollama import OllamaClient
+from ragbot.providers.ollama import OllamaClient, OllamaError
 from ragbot.providers.qdrant import QdrantError, QdrantVectorIndex
 from ragbot.storage.catalog import IndexManifestRepository
 from ragbot.storage.database import fts5_available
@@ -154,6 +154,34 @@ def _index_capability(
     return DependencyStatus(status="ready", index_version=active.index_version)
 
 
+def _generation_capability(settings: Settings) -> DependencyStatus:
+    """Generation capability (Phase 4B); never gates overall readiness."""
+    model = (settings.llm_model or "").strip()
+    if not model:
+        return DependencyStatus(
+            status="not_configured",
+            detail=(
+                "RAG_LLM_MODEL is not set; generation is unavailable but "
+                "document/search APIs are unaffected"
+            ),
+        )
+    client = OllamaClient(settings, timeout=PROBE_TIMEOUT_SECONDS)
+    if not client.is_available():
+        return DependencyStatus(status="unavailable", detail="ollama unreachable")
+    try:
+        installed = client.is_model_available(model)
+    except OllamaError:
+        return DependencyStatus(
+            status="unavailable", detail="model catalog probe failed"
+        )
+    if not installed:
+        return DependencyStatus(
+            status="model_not_installed",
+            detail=f"model {model!r} is not installed locally (never auto-pulled)",
+        )
+    return DependencyStatus(status="ready", detail=f"model {model!r} installed locally")
+
+
 def _retrieval_capability(request: Request) -> DependencyStatus:
     """FTS5 lexical capability (Phase 4A); dense needs the index too."""
     database: Any = getattr(request.app.state, "database", None)
@@ -185,6 +213,7 @@ def readiness(request: Request) -> JSONResponse:
                 "qdrant": DependencyStatus(status="not_initialized"),
                 "index": DependencyStatus(status="not_initialized"),
                 "retrieval": DependencyStatus(status="not_initialized"),
+                "generation": DependencyStatus(status="not_initialized"),
             },
         )
         return JSONResponse(status_code=503, content=body.model_dump())
@@ -208,6 +237,7 @@ def readiness(request: Request) -> JSONResponse:
                 request, ollama_up=ollama_up, qdrant_up=qdrant_up
             ),
             "retrieval": _retrieval_capability(request),
+            "generation": _generation_capability(settings),
         },
     )
     return JSONResponse(

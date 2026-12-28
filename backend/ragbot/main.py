@@ -27,12 +27,15 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ragbot import __version__
+from ragbot.api.chats import ChatApiError
+from ragbot.api.chats import router as chats_router
 from ragbot.api.documents import router as documents_router
 from ragbot.api.health import router as health_router
 from ragbot.api.indexing import router as indexing_router
 from ragbot.api.search import SearchApiError
 from ragbot.api.search import router as search_router
 from ragbot.config import Settings
+from ragbot.generation.service import GenerationService
 from ragbot.providers.ollama import OllamaClient
 from ragbot.providers.qdrant import QdrantVectorIndex
 from ragbot.retrieval.service import RetrievalService
@@ -86,12 +89,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime_dir=settings.resolved_runtime_dir,
     )
     app.state.database = database
-    app.state.retrieval_service = RetrievalService(
+    retrieval_service = RetrievalService(
         database,
         settings,
         OllamaClient(settings, timeout=settings.embedding_timeout_seconds),
         QdrantVectorIndex(settings, timeout=settings.qdrant_timeout_seconds),
     )
+    app.state.retrieval_service = retrieval_service
+    generation_service = GenerationService(
+        database,
+        settings,
+        retrieval_service,
+        OllamaClient(settings, timeout=settings.generation_timeout_seconds),
+    )
+    # A previous process may have died mid-generation: its running
+    # requests are interrupted (never completed) before serving.
+    interrupted = generation_service.reconcile_interrupted()
+    app.state.generation_service = generation_service
+    if interrupted:
+        logger.warning(
+            "startup reconciliation marked %d generation request(s) interrupted",
+            interrupted,
+        )
     app.state.ready = True
     logger.info(
         "backend started (sqlite database_name=%s schema_version=%s)",
@@ -102,6 +121,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         app.state.ready = False
+        app.state.generation_service = None
         app.state.retrieval_service = None
         app.state.database = None
         database.close()
@@ -121,6 +141,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = resolved
     app.state.database = None
     app.state.retrieval_service = None
+    app.state.generation_service = None
     app.state.ready = False
 
     @app.middleware("http")
@@ -155,6 +176,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
         )
 
+    @app.exception_handler(ChatApiError)
+    async def chat_api_error_handler(
+        request: Request, exc: ChatApiError
+    ) -> JSONResponse:
+        details = {"hint": exc.hint} if exc.hint else None
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_error_body(exc.code, exc.message, details=details),
+        )
+
     @app.exception_handler(SearchApiError)
     async def search_api_error_handler(
         request: Request, exc: SearchApiError
@@ -179,6 +210,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(documents_router)
     app.include_router(indexing_router)
     app.include_router(search_router)
+    app.include_router(chats_router)
     return app
 
 

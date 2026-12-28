@@ -2,6 +2,7 @@
 
 from ragbot.providers.base import (
     EmbeddingProvider,
+    GenerationChunk,
     GenerationProvider,
     ModelCatalogProvider,
 )
@@ -24,6 +25,7 @@ from ragbot.providers.qdrant import (
 __all__ = [
     "CollectionInfo",
     "EmbeddingProvider",
+    "GenerationChunk",
     "GenerationProvider",
     "ModelCatalogProvider",
     "OllamaClient",

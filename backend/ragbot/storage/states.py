@@ -33,11 +33,14 @@ from typing import TypeVar
 
 __all__ = [
     "DOCUMENT_TRANSITIONS",
+    "GENERATION_REQUEST_TRANSITIONS",
     "JOB_TRANSITIONS",
     "DocumentStatus",
+    "GenerationRequestStatus",
     "IngestionJobStatus",
     "InvalidStateTransition",
     "validate_document_transition",
+    "validate_generation_request_transition",
     "validate_job_transition",
 ]
 
@@ -67,6 +70,40 @@ class IngestionJobStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+class GenerationRequestStatus(StrEnum):
+    """Lifecycle of one streamed-answer request (Phase 4B).
+
+    ``running`` is the only non-terminal state. ``interrupted`` is
+    assigned only by startup reconciliation: a request still marked
+    running when a new process starts belonged to a dead process and
+    its answer outcome is unknown — never ``completed``.
+    """
+
+    RUNNING = "running"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+
+
+GENERATION_REQUEST_TRANSITIONS: dict[
+    GenerationRequestStatus, frozenset[GenerationRequestStatus]
+] = {
+    GenerationRequestStatus.RUNNING: frozenset(
+        {
+            GenerationRequestStatus.COMPLETED,
+            GenerationRequestStatus.CANCELLED,
+            GenerationRequestStatus.FAILED,
+            GenerationRequestStatus.INTERRUPTED,
+        }
+    ),
+    GenerationRequestStatus.COMPLETED: frozenset(),
+    GenerationRequestStatus.CANCELLED: frozenset(),
+    GenerationRequestStatus.FAILED: frozenset(),
+    GenerationRequestStatus.INTERRUPTED: frozenset(),
+}
 
 
 DOCUMENT_TRANSITIONS: dict[DocumentStatus, frozenset[DocumentStatus]] = {
@@ -169,3 +206,10 @@ def validate_job_transition(
 ) -> None:
     """Raise :class:`InvalidStateTransition` unless the edge is allowed."""
     _validate("ingestion job", JOB_TRANSITIONS, current, target)
+
+
+def validate_generation_request_transition(
+    current: GenerationRequestStatus, target: GenerationRequestStatus
+) -> None:
+    """Raise :class:`InvalidStateTransition` unless the edge is allowed."""
+    _validate("generation request", GENERATION_REQUEST_TRANSITIONS, current, target)

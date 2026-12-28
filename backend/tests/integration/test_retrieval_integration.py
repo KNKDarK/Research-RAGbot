@@ -37,7 +37,7 @@ pytestmark = pytest.mark.integration
 def test_real_fts5_lexical_search_over_temp_sqlite(tmp_path: Path) -> None:
     """FTS5 + triggers + ready/version SQL filters on a real database."""
     database = Database(tmp_path / "state.sqlite3")
-    assert database.initialize() == 3
+    assert database.initialize() == 4
     with database.connection() as conn:
         conn.execute(
             "INSERT INTO documents (id, collection_id, original_filename, "

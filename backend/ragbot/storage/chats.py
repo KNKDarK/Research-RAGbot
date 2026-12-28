@@ -15,6 +15,7 @@ from ragbot.storage.records import ChatRecord, CitationRecord, MessageRecord
 __all__ = ["ChatRepository"]
 
 _VALID_ROLES = {"system", "user", "assistant"}
+_VALID_MESSAGE_STATUSES = {"completed", "cancelled", "failed", "interrupted"}
 
 
 def _check_page_range(page_start: int | None, page_end: int | None) -> None:
@@ -53,6 +54,19 @@ class ChatRepository:
             ).fetchone()
         return ChatRecord.from_row(row) if row is not None else None
 
+    def list_chats(self, *, limit: int = 100, offset: int = 0) -> list[ChatRecord]:
+        if limit <= 0:
+            raise ValueError("limit must be > 0")
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        with self._database.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM chats ORDER BY updated_at DESC, "
+                "created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+        return [ChatRecord.from_row(row) for row in rows]
+
     def add_message(
         self,
         *,
@@ -62,6 +76,7 @@ class ChatRepository:
         content: str,
         model: str | None = None,
         error_message: str | None = None,
+        status: str | None = None,
     ) -> MessageRecord:
         if role not in _VALID_ROLES:
             raise ValueError(
@@ -69,6 +84,10 @@ class ChatRepository:
             )
         if not content.strip():
             raise ValueError("content must be a non-empty string")
+        if status is not None and status not in _VALID_MESSAGE_STATUSES:
+            raise ValueError(
+                f"status must be one of: {', '.join(sorted(_VALID_MESSAGE_STATUSES))}"
+            )
         with self._database.connection() as conn:
             with self._database.transaction(conn):
                 ordinal_row = conn.execute(
@@ -79,7 +98,8 @@ class ChatRepository:
                 ordinal = int(ordinal_row[0])
                 conn.execute(
                     "INSERT INTO messages (id, chat_id, ordinal, role, content, "
-                    "model, error_message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "model, error_message, created_at, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         message_id,
                         chat_id,
@@ -89,6 +109,7 @@ class ChatRepository:
                         model,
                         error_message,
                         utc_now_iso(),
+                        status,
                     ),
                 )
                 conn.execute(
@@ -99,6 +120,13 @@ class ChatRepository:
                 "SELECT * FROM messages WHERE id = ?", (message_id,)
             ).fetchone()
         return MessageRecord.from_row(row)
+
+    def get_message(self, message_id: str) -> MessageRecord | None:
+        with self._database.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM messages WHERE id = ?", (message_id,)
+            ).fetchone()
+        return MessageRecord.from_row(row) if row is not None else None
 
     def list_messages(
         self, chat_id: str, *, limit: int = 500, offset: int = 0

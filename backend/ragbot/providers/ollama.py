@@ -29,16 +29,18 @@ Deliberate differences from the legacy module:
 
 from __future__ import annotations
 
+import codecs
 import json
 import math
 import random
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
-from typing import TypeVar
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import Any, TypeVar
 
 from ragbot.config import Settings
+from ragbot.providers.base import GenerationChunk
 
 __all__ = [
     "EMBED_INPUT_SERIALIZATION",
@@ -46,9 +48,21 @@ __all__ = [
     "OllamaClient",
     "OllamaError",
     "OllamaUnavailable",
+    "StreamTransport",
     "Transport",
     "invoke_with_retry",
 ]
+
+#: Provider-reported timing/count keys copied from terminal stream
+#: records when present (never fabricated when absent).
+_STREAM_INFO_KEYS = (
+    "total_duration",
+    "load_duration",
+    "prompt_eval_count",
+    "prompt_eval_duration",
+    "eval_count",
+    "eval_duration",
+)
 
 # Embedding identity recorded in index fingerprints (Phase 3). The
 # serialization is the verbatim chunk text (no prefix/suffix added by
@@ -62,6 +76,13 @@ EMBED_NORMALIZATION = "none-provider-returned-v1"
 # (method, url, json payload or None, timeout seconds) -> (HTTP status, body)
 Transport = Callable[
     [str, str, "dict[str, object] | None", float], tuple[int, dict[str, object]]
+]
+
+# Streaming variant: yields raw response-body chunks (arbitrary byte
+# splits, possibly mid-UTF-8-character or mid-JSON-record). Closing
+# the returned iterator must close the underlying HTTP response.
+StreamTransport = Callable[
+    [str, str, "dict[str, object] | None", float], Iterator[bytes]
 ]
 
 T = TypeVar("T")
@@ -117,6 +138,57 @@ def _urllib_transport(
     return status, body
 
 
+def _urllib_stream_transport(
+    method: str,
+    url: str,
+    payload: dict[str, object] | None,
+    timeout: float,
+) -> Iterator[bytes]:
+    """Yield response-body chunks; always closes the HTTP response."""
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        detail = ""
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        if isinstance(parsed, dict):
+            error_value = parsed.get("error")
+            detail = (
+                f": {error_value}"
+                if isinstance(error_value, str) and error_value
+                else ""
+            )
+        raise OllamaError(
+            f"Ollama {method} {url} returned HTTP {int(exc.code)}{detail}",
+            status=int(exc.code),
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise OllamaUnavailable(f"cannot reach Ollama at {url}: {exc}") from exc
+    try:
+        while True:
+            try:
+                chunk = response.read(8192)
+            except (TimeoutError, OSError) as exc:
+                raise OllamaUnavailable(
+                    f"Ollama stream from {url} failed mid-response: {exc}"
+                ) from exc
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        response.close()
+
+
 def invoke_with_retry(
     fn: Callable[[], T],
     *,
@@ -159,11 +231,15 @@ class OllamaClient:
         *,
         transport: Transport | None = None,
         timeout: float = 10.0,
+        stream_transport: StreamTransport | None = None,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout must be > 0 seconds")
         self._settings = settings
         self._transport: Transport = transport or _urllib_transport
+        self._stream_transport: StreamTransport = (
+            stream_transport or _urllib_stream_transport
+        )
         self._timeout = timeout
 
     @property
@@ -341,3 +417,106 @@ class OllamaClient:
         if not isinstance(response, str):
             raise OllamaError("Ollama /api/generate response has no response text")
         return response
+
+    def generate_stream(
+        self, prompt: str, *, model: str | None = None
+    ) -> Iterator[GenerationChunk]:
+        """Stream a completion as exact provider fragments.
+
+        Uses ``POST /api/generate`` with ``stream=true``, the exact
+        configured model tag, and the configured generation options.
+        JSON-lines records are reassembled across arbitrary transport
+        reads (including splits inside UTF-8 characters); blank lines
+        are skipped; provider ``error`` records, malformed JSON,
+        invalid shapes, and EOF before the terminal ``done`` record
+        raise :class:`OllamaError` (connection/timeout problems raise
+        :class:`OllamaUnavailable`). Reasoning/thinking fields are
+        never yielded as answer text. Closing this iterator (consumer
+        cancellation/disconnect) closes the underlying HTTP response
+        via the transport iterator's ``close()``.
+        """
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
+        model_name = (model or self._settings.require_llm_model()).strip()
+        payload: dict[str, object] = {
+            "model": model_name,
+            "prompt": prompt,
+            "stream": True,
+            "options": {
+                "temperature": self._settings.temperature,
+                "num_ctx": self._settings.num_ctx,
+                "num_predict": self._settings.num_predict,
+            },
+        }
+        yield from self._iter_generate_stream(payload)
+
+    def _iter_generate_stream(
+        self, payload: dict[str, object]
+    ) -> Iterator[GenerationChunk]:
+        url = f"{self._settings.ollama_url}/api/generate"
+        stream = self._stream_transport("POST", url, payload, self._timeout)
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        buffer = ""
+        saw_done = False
+        try:
+            for raw_chunk in stream:
+                if not isinstance(raw_chunk, (bytes, bytearray, memoryview)):
+                    raise OllamaError("Ollama stream transport yielded non-bytes")
+                try:
+                    buffer += decoder.decode(bytes(raw_chunk))
+                except UnicodeDecodeError as exc:
+                    raise OllamaError("Ollama stream contained invalid UTF-8") from exc
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    chunk = _parse_stream_record(line)
+                    if chunk is None:
+                        continue
+                    saw_done = saw_done or chunk.done
+                    yield chunk
+                    if chunk.done:
+                        return
+            try:
+                buffer += decoder.decode(b"", final=True)
+            except UnicodeDecodeError as exc:
+                raise OllamaError("Ollama stream contained invalid UTF-8") from exc
+            if buffer.strip():
+                chunk = _parse_stream_record(buffer)
+                if chunk is not None:
+                    saw_done = saw_done or chunk.done
+                    yield chunk
+            if not saw_done:
+                raise OllamaError("Ollama stream ended without a terminal done record")
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+
+
+def _parse_stream_record(line: str) -> GenerationChunk | None:
+    """Parse one JSON-lines record; ``None`` for blank lines."""
+    text = line.strip()
+    if not text:
+        return None
+    try:
+        record: Any = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise OllamaError("Ollama stream contained a malformed JSON record") from exc
+    if not isinstance(record, dict):
+        raise OllamaError("Ollama stream record is not a JSON object")
+    error_value = record.get("error")
+    if error_value is not None:
+        detail = error_value if isinstance(error_value, str) else "provider error"
+        raise OllamaError(f"Ollama generation failed: {detail}")
+    fragment = record.get("response", "")
+    if not isinstance(fragment, str):
+        raise OllamaError("Ollama stream record has a non-text response fragment")
+    done_value = record.get("done", False)
+    if not isinstance(done_value, bool):
+        raise OllamaError("Ollama stream record has a non-boolean done flag")
+    info: dict[str, Any] = {}
+    if done_value:
+        for key in _STREAM_INFO_KEYS:
+            value = record.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                info[key] = value
+    return GenerationChunk(text=fragment, done=done_value, info=info)

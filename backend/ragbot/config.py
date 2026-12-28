@@ -103,7 +103,11 @@ class Settings:
     rrf_rank_constant: int = 60
     retrieval_max_results: int = 25
     max_subquestions: int = 3
+    # Phase 4B generation: in-process concurrency slots (1 = one
+    # streamed answer at a time; excess requests get generation_busy)
+    # and the per-request provider timeout (seconds).
     generation_slots: int = 1
+    generation_timeout_seconds: float = 120.0
     ingestion_workers: int = 1
     ingestion_lease_seconds: int = 120
     ingestion_poll_interval_seconds: float = 1.0
@@ -249,6 +253,11 @@ class Settings:
         ):
             _require_positive(field_name, getattr(self, field_name))
         _require_positive("retrieval_max_results", self.retrieval_max_results)
+        if self.generation_slots > 8:
+            raise ConfigurationError(
+                "generation_slots must be <= 8 (conservative local-generation "
+                f"concurrency bound), got {self.generation_slots}"
+            )
         if self.retrieval_max_results > 100:
             raise ConfigurationError(
                 "retrieval_max_results must be <= 100 (conservative server cap), "
@@ -269,6 +278,7 @@ class Settings:
         for field_name in (
             "embedding_timeout_seconds",
             "qdrant_timeout_seconds",
+            "generation_timeout_seconds",
             "indexing_poll_interval_seconds",
         ):
             value = getattr(self, field_name)
@@ -461,6 +471,9 @@ class Settings:
             retrieval_max_results=get_int("RAG_RETRIEVAL_MAX_RESULTS", 25),
             max_subquestions=get_int("RAG_MAX_SUBQUESTIONS", 3),
             generation_slots=get_int("RAG_GENERATION_SLOTS", 1),
+            generation_timeout_seconds=get_float(
+                "RAG_GENERATION_TIMEOUT_SECONDS", 120.0
+            ),
             ingestion_workers=get_int("RAG_INGESTION_WORKERS", 1),
             ingestion_lease_seconds=get_int("RAG_INGESTION_LEASE_SECONDS", 120),
             ingestion_poll_interval_seconds=get_float(

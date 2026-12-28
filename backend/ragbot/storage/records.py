@@ -14,13 +14,18 @@ from enum import StrEnum
 from typing import Any
 
 from ragbot.documents import DocumentOrigin
-from ragbot.storage.states import DocumentStatus, IngestionJobStatus
+from ragbot.storage.states import (
+    DocumentStatus,
+    GenerationRequestStatus,
+    IngestionJobStatus,
+)
 
 __all__ = [
     "ChatRecord",
     "ChunkRecord",
     "CitationRecord",
     "DocumentRecord",
+    "GenerationRequestRecord",
     "IndexManifestRecord",
     "IndexManifestStatus",
     "IngestionJobRecord",
@@ -263,9 +268,13 @@ class MessageRecord:
     model: str | None
     error_message: str | None
     created_at: str
+    # Phase 4B terminal answer state for assistant messages
+    # (completed/cancelled/failed); NULL for user/system/legacy rows.
+    status: str | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> MessageRecord:
+        keys = row.keys()
         return cls(
             id=row["id"],
             chat_id=row["chat_id"],
@@ -275,6 +284,7 @@ class MessageRecord:
             model=row["model"],
             error_message=row["error_message"],
             created_at=row["created_at"],
+            status=row["status"] if "status" in keys else None,
         )
 
 
@@ -331,4 +341,63 @@ class IndexManifestRecord:
             created_at=row["created_at"],
             activated_at=row["activated_at"],
             retired_at=row["retired_at"],
+        )
+
+
+def _loads_list(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    return tuple(str(item) for item in parsed)
+
+
+def _loads_optional_list(raw: str | None) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    return _loads_list(raw)
+
+
+@dataclass(frozen=True)
+class GenerationRequestRecord:
+    """One durable generation request (Phase 4B idempotency/recovery)."""
+
+    id: str
+    chat_id: str
+    client_request_id: str
+    user_message_id: str | None
+    assistant_message_id: str | None
+    query: str
+    document_ids: tuple[str, ...] | None
+    origin: str | None
+    evidence_limit: int | None
+    status: GenerationRequestStatus
+    model: str | None
+    error_message: str | None
+    warnings: tuple[str, ...]
+    created_at: str
+    finished_at: str | None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> GenerationRequestRecord:
+        return cls(
+            id=row["id"],
+            chat_id=row["chat_id"],
+            client_request_id=row["client_request_id"],
+            user_message_id=row["user_message_id"],
+            assistant_message_id=row["assistant_message_id"],
+            query=row["query"],
+            document_ids=_loads_optional_list(row["document_ids_json"]),
+            origin=row["origin"],
+            evidence_limit=row["evidence_limit"],
+            status=GenerationRequestStatus(row["status"]),
+            model=row["model"],
+            error_message=row["error_message"],
+            warnings=_loads_list(row["warnings_json"]),
+            created_at=row["created_at"],
+            finished_at=row["finished_at"],
         )
