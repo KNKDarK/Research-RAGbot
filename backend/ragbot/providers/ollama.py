@@ -1,0 +1,273 @@
+"""Ollama access extracted from the legacy ``engine.py``.
+
+Legacy behaviours carried over:
+
+* reachability probe equivalent to ``_ollama_available()``
+  (``GET /api/version``), but uncached and failure-explicit;
+* embedding and generation calls for the configured models, including
+  the exponential-backoff retry helper (``invoke_with_retry``);
+* configured temperature / context / prediction limits on generation.
+
+Deliberate differences from the legacy module:
+
+* Implemented on the standard-library HTTP client, so Phase 1 needs no
+  LangChain install and downloads no models. It talks to a *locally
+  already-running* Ollama server only.
+* Importing this module mutates **no** environment variables. In
+  particular it never sets ``HSA_OVERRIDE_GFX_VERSION``,
+  ``OLLAMA_NUM_GPU``, or any other GPU override (the legacy module sets
+  the first at import; that behaviour is not carried into the backend).
+* No layer-placement control is exposed. Ollama is used with
+  provider-managed placement; any future explicit-offload provider
+  (e.g. llama.cpp) would apply placement only when a model is loaded at
+  a request boundary — never during an active generation. This client
+  has no API that could move layers mid-generation.
+* Model availability is an exact tag match against ``GET /api/tags``;
+  a configured generation tag is required (see
+  ``Settings.require_llm_model``) and is never invented here.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from typing import TypeVar
+
+from ragbot.config import Settings
+
+__all__ = [
+    "OllamaClient",
+    "OllamaError",
+    "OllamaUnavailable",
+    "Transport",
+    "invoke_with_retry",
+]
+
+# (method, url, json payload or None, timeout seconds) -> (HTTP status, body)
+Transport = Callable[
+    [str, str, "dict[str, object] | None", float], tuple[int, dict[str, object]]
+]
+
+T = TypeVar("T")
+
+
+class OllamaError(RuntimeError):
+    """Ollama returned an error status or a malformed response."""
+
+
+class OllamaUnavailable(OllamaError):
+    """Ollama could not be reached at all (connection refused, timeout...)."""
+
+
+def _urllib_transport(
+    method: str,
+    url: str,
+    payload: dict[str, object] | None,
+    timeout: float,
+) -> tuple[int, dict[str, object]]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8"))
+            status = int(response.status)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        return int(exc.code), parsed if isinstance(parsed, dict) else {}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise OllamaUnavailable(f"cannot reach Ollama at {url}: {exc}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OllamaError(f"Ollama returned a non-JSON response from {url}") from exc
+    if not isinstance(body, dict):
+        raise OllamaError(f"Ollama returned a non-object JSON response from {url}")
+    return status, body
+
+
+def invoke_with_retry(
+    fn: Callable[[], T],
+    *,
+    max_retries: int = 3,
+    base_delay: float = 1.0,
+    max_delay: float = 60.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> T:
+    """Call ``fn`` with exponential backoff + jitter (extracted legacy helper).
+
+    ``sleep`` is injectable so tests never wait in real time.
+    """
+    if max_retries < 0:
+        raise ValueError("max_retries must be >= 0")
+    if base_delay < 0 or max_delay < 0:
+        raise ValueError("base_delay and max_delay must be >= 0")
+    last_exception: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - retry policy is generic
+            last_exception = exc
+            if attempt < max_retries:
+                delay = min(base_delay * (2**attempt), max_delay)
+                sleep(delay + random.uniform(0, delay * 0.1))
+    assert last_exception is not None  # for type checkers; loop ran >= 1 time
+    raise last_exception
+
+
+class OllamaClient:
+    """Thin, typed client for a local Ollama HTTP server.
+
+    Satisfies :class:`ragbot.providers.base.EmbeddingProvider`,
+    ``GenerationProvider``, and ``ModelCatalogProvider`` structurally.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: Transport | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        if timeout <= 0:
+            raise ValueError("timeout must be > 0 seconds")
+        self._settings = settings
+        self._transport: Transport = transport or _urllib_transport
+        self._timeout = timeout
+
+    @property
+    def settings(self) -> Settings:
+        return self._settings
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        url = f"{self._settings.ollama_url}{path}"
+        status, body = self._transport(method, url, payload, self._timeout)
+        if status != 200:
+            detail = body.get("error")
+            suffix = f": {detail}" if isinstance(detail, str) and detail else ""
+            raise OllamaError(f"Ollama {method} {path} returned HTTP {status}{suffix}")
+        return body
+
+    # -- health / catalog ---------------------------------------------------
+
+    def is_available(self) -> bool:
+        """True iff ``GET /api/version`` succeeds. Never raises for outages."""
+        try:
+            self._request("GET", "/api/version")
+        except OllamaError:
+            return False
+        return True
+
+    def version(self) -> str:
+        body = self._request("GET", "/api/version")
+        version = body.get("version")
+        if not isinstance(version, str) or not version.strip():
+            raise OllamaError("Ollama /api/version response has no version string")
+        return version.strip()
+
+    def list_models(self) -> list[str]:
+        body = self._request("GET", "/api/tags")
+        models = body.get("models")
+        if not isinstance(models, list):
+            raise OllamaError("Ollama /api/tags response has no models list")
+        names: list[str] = []
+        for entry in models:
+            name = entry.get("name") if isinstance(entry, Mapping) else None
+            if not isinstance(name, str):
+                raise OllamaError(
+                    "Ollama /api/tags response contains a malformed model entry"
+                )
+            names.append(name)
+        return names
+
+    def is_model_available(self, model: str) -> bool:
+        """Exact tag match only — ``qwen:x`` does not match ``qwen:x:2b``."""
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty string")
+        return model.strip() in self.list_models()
+
+    # -- inference ----------------------------------------------------------
+
+    def embed(
+        self, texts: Sequence[str], *, model: str | None = None
+    ) -> list[list[float]]:
+        if not texts:
+            raise ValueError("texts must contain at least one item")
+        cleaned: list[str] = []
+        for index, text in enumerate(texts):
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(f"texts[{index}] must be a non-empty string")
+            cleaned.append(text)
+        model_name = (model or self._settings.embed_model).strip()
+
+        body = self._request(
+            "POST", "/api/embed", {"model": model_name, "input": cleaned}
+        )
+        embeddings = body.get("embeddings")
+        if not isinstance(embeddings, list) or len(embeddings) != len(cleaned):
+            raise OllamaError(
+                "Ollama /api/embed response must contain one embedding per input"
+            )
+        result: list[list[float]] = []
+        dimension: int | None = None
+        for vector in embeddings:
+            if (
+                not isinstance(vector, list)
+                or not vector
+                or any(
+                    isinstance(value, bool) or not isinstance(value, (int, float))
+                    for value in vector
+                )
+            ):
+                raise OllamaError(
+                    "Ollama /api/embed response contains a malformed embedding"
+                )
+            if dimension is None:
+                dimension = len(vector)
+            elif len(vector) != dimension:
+                raise OllamaError(
+                    "Ollama /api/embed returned inconsistent embedding dimensions"
+                )
+            result.append([float(value) for value in vector])
+        return result
+
+    def generate(self, prompt: str, *, model: str | None = None) -> str:
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
+        # Raises ConfigurationError if no exact local tag was configured;
+        # this client never substitutes an invented/default model.
+        model_name = (model or self._settings.require_llm_model()).strip()
+
+        body = self._request(
+            "POST",
+            "/api/generate",
+            {
+                "model": model_name,
+                "prompt": prompt,
+                "stream": False,
+                "options": {
+                    "temperature": self._settings.temperature,
+                    "num_ctx": self._settings.num_ctx,
+                    "num_predict": self._settings.num_predict,
+                },
+            },
+        )
+        response = body.get("response")
+        if not isinstance(response, str):
+            raise OllamaError("Ollama /api/generate response has no response text")
+        return response

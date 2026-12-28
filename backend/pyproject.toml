@@ -1,0 +1,40 @@
+# Target backend project (README: backend/pyproject.toml).
+# Phase 1 has no runtime dependencies: the extracted configuration,
+# document-model, and Ollama-access code uses only the standard library.
+# The legacy root requirements.txt / pyproject.toml are preserved
+# untouched until the replacement reaches feature parity.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ragbot-backend"
+version = "0.1.0"
+description = "Local-first RAG research assistant backend (target v1, Phase 1 foundation)"
+readme = "../README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "mypy",
+    "pytest",
+    "ruff",
+]
+
+[tool.setuptools.packages.find]
+include = ["ragbot*"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "integration: requires a real local Ollama server (never downloads models); skipped when unreachable",
+]
