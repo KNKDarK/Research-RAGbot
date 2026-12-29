@@ -1,0 +1,21 @@
+# Local Qdrant (server mode) for the RAG backend — Phase 3 development.
+#
+#   cd backend && docker compose -f docker-compose.qdrant.yml up -d
+#   docker compose -f docker-compose.qdrant.yml down        # keep data
+#   docker compose -f docker-compose.qdrant.yml down -v     # DELETE data
+#
+# The REST port is bound to 127.0.0.1 only (never all interfaces), and
+# the gRPC port / dashboard are not published at all. Data lives in the
+# named volume below; `down -v` is destructive — don't run it casually.
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.11.3
+    container_name: ragbot-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+volumes:
+  qdrant_data:

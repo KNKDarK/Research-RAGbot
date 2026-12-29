@@ -46,8 +46,10 @@ cache/
 # Coverage
 .coverage
 
-# Lock files (Streamlit Cloud uses requirements.txt)
+# Lock files (Streamlit Cloud uses requirements.txt at the root;
+# the target backend under backend/ commits its own uv.lock)
 uv.lock
+!backend/uv.lock
 
 # OS files
 .DS_Store

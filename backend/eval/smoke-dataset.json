@@ -1,0 +1,130 @@
+{
+  "corpus": "smoke-fixture-v1",
+  "description": "Deterministic SYNTHETIC smoke fixture for harness mechanics. Not evidence of real research-RAG quality.",
+  "format_version": 1,
+  "methodology": "Hand-labelled against the synthetic four-document fixture corpus by construction (gold chunk located by its distinguishing sentence).",
+  "name": "smoke-suite",
+  "queries": [
+    {
+      "category": "lexical-distinctive",
+      "notes": "Single distinctive token; lexical leg must find it.",
+      "query": "zephyrquill",
+      "query_id": "q-lexical-zephyr",
+      "relevant_chunk_ids": [
+        "712a6e0b-9418-5a89-beae-e5578e29dd61"
+      ],
+      "relevant_document_ids": [],
+      "tags": [
+        "smoke"
+      ]
+    },
+    {
+      "acceptable_chunk_ids": [
+        "712a6e0b-9418-5a89-beae-e5578e29dd61"
+      ],
+      "category": "single-document",
+      "notes": "Chunk gold plus a substitute chunk; document gold.",
+      "query": "wind turbine blade pitch anemometer nacelle rotor",
+      "query_id": "q-turbine-overview",
+      "relevant_chunk_ids": [
+        "76cb1469-54f6-58d2-8a16-5b4693b46577"
+      ],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "tags": [
+        "smoke"
+      ]
+    },
+    {
+      "category": "overlapping-candidates",
+      "notes": "Both tides and turbines documents discuss harbor maintenance.",
+      "query": "harbor ledger maintenance timber",
+      "query_id": "q-harbor-overlap",
+      "relevant_chunk_ids": [
+        "b7a79a14-2118-55a3-94b7-a21eae521854"
+      ],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-00000000000b"
+      ],
+      "tags": [
+        "smoke"
+      ]
+    },
+    {
+      "category": "scoped",
+      "document_ids": [
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "notes": "Scope must be preserved exactly in both legs.",
+      "query": "harbor maintenance timber",
+      "query_id": "q-scoped-turbine",
+      "relevant_chunk_ids": [
+        "b680cbbf-1166-5ce8-84b1-4a4c277e58a5"
+      ],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "tags": [
+        "smoke"
+      ]
+    },
+    {
+      "category": "semantic",
+      "notes": "Topic vocabulary shared with several coffee chunks.",
+      "query": "espresso water temperature extraction brewing",
+      "query_id": "q-coffee-temperature",
+      "relevant_chunk_ids": [
+        "40e1a66c-0f16-5628-a980-caa215e02c9f"
+      ],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-000000000005"
+      ],
+      "tags": [
+        "smoke"
+      ]
+    },
+    {
+      "category": "semantic",
+      "notes": "Distinctive beekeeping vocabulary.",
+      "query": "smoker bellows cool colony inspection hive",
+      "query_id": "q-bees-smoker",
+      "relevant_chunk_ids": [
+        "8bd4f941-be18-5d2b-a70d-7dc54c6af59d"
+      ],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-000000000008"
+      ],
+      "tags": [
+        "smoke"
+      ]
+    },
+    {
+      "category": "document-level-only",
+      "notes": "Document gold only; chunk metrics must not claim it.",
+      "query": "harmonic constituents predict water level",
+      "query_id": "q-tides-document-only",
+      "relevant_chunk_ids": [],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-00000000000b"
+      ],
+      "tags": [
+        "smoke"
+      ]
+    },
+    {
+      "category": "unanswerable-diagnostic",
+      "labelled": false,
+      "notes": "Unlabelled diagnostic: vocabulary absent from the corpus. Dense nearest-neighbour search may still return items; the lexical leg should not.",
+      "query": "quantum chromodynamics lattice",
+      "query_id": "q-no-match-diagnostic",
+      "relevant_chunk_ids": [],
+      "relevant_document_ids": [],
+      "tags": [
+        "smoke"
+      ]
+    }
+  ],
+  "revision": "1",
+  "synthetic": true
+}

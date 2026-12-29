@@ -1,0 +1,5 @@
+# Local backend configuration and generated files (never commit real tags/env)
+.env
+__pycache__/
+*.py[cod]
+artifacts/

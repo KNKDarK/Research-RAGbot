@@ -1,0 +1,559 @@
+{
+  "active_index": {
+    "collection_name": "ragbot-idx-3e3ffe66cd216d8e",
+    "document_count": 0,
+    "embedding_model": "smoke-fake-embed",
+    "index_version": "idx-3e3ffe66cd216d8e",
+    "status": "active",
+    "vector_count": 0,
+    "vector_dimension": 48
+  },
+  "app_git_commit": "e30c370cbf48f9e6ea6b4e3b1e9ffabc697cdc2d",
+  "candidate_pool_recall": {
+    "reason": "RetrievalService diagnostics expose candidate counts only, not the pre-evidence ordered chunk ids; all recall/MRR metrics are computed over the ordered final evidence.",
+    "status": "unavailable"
+  },
+  "dataset": {
+    "content_hash": "aa7d47e007e3c40420f192101a0055e7e85bbc81492e1156850e498989232e59",
+    "corpus": "smoke-fixture-v1",
+    "format_version": 1,
+    "name": "smoke-suite",
+    "revision": "1",
+    "synthetic": true
+  },
+  "embedding": {
+    "dimension": 48,
+    "model": "smoke-fake-embed",
+    "provider": "smoke-fake-embedder"
+  },
+  "environment_verification": {
+    "mode": "fakes",
+    "ollama": "not_applicable",
+    "qdrant": "not_applicable"
+  },
+  "errors": [],
+  "execution_mode": "fakes",
+  "generated_at": "2026-12-28T09:34:48.636910+00:00",
+  "queries": [
+    {
+      "acceptable_chunk_ids": [],
+      "category": "lexical-distinctive",
+      "degraded": false,
+      "diagnostics": {
+        "dense_candidates": 22,
+        "dense_error": null,
+        "fused_candidates": 22,
+        "lexical_candidates": 1,
+        "lexical_error": null
+      },
+      "error": null,
+      "evidence_count": 6,
+      "first_relevant_chunk_rank": 1,
+      "first_relevant_document_rank": null,
+      "found_acceptable_chunk_ids": [],
+      "found_document_ids": [],
+      "found_relevant_chunk_ids": [
+        "712a6e0b-9418-5a89-beae-e5578e29dd61"
+      ],
+      "labelled": true,
+      "latency_ms": 21.17,
+      "missing_acceptable_chunk_ids": [],
+      "missing_document_ids": [],
+      "missing_relevant_chunk_ids": [],
+      "parent_expanded_count": 5,
+      "predicted_chunk_ids": [
+        "712a6e0b-9418-5a89-beae-e5578e29dd61",
+        "7024ed57-d104-58f3-9413-3539f6bccb99",
+        "b1547046-3d62-5883-be2b-9fd3ac27687c",
+        "40e1a66c-0f16-5628-a980-caa215e02c9f",
+        "8bd4f941-be18-5d2b-a70d-7dc54c6af59d",
+        "36d1cadd-c4e2-5f62-a505-4e803175b6f5"
+      ],
+      "predicted_document_ids": [
+        "01000000-0000-0000-0000-000000000002",
+        "01000000-0000-0000-0000-000000000008",
+        "01000000-0000-0000-0000-000000000005"
+      ],
+      "query": "zephyrquill",
+      "query_id": "q-lexical-zephyr",
+      "relevant_chunk_ids": [
+        "712a6e0b-9418-5a89-beae-e5578e29dd61"
+      ],
+      "relevant_document_ids": [],
+      "scope": {
+        "document_ids": null,
+        "origin": null
+      },
+      "status": "evaluated",
+      "tags": [
+        "smoke"
+      ],
+      "truncated": false
+    },
+    {
+      "acceptable_chunk_ids": [
+        "712a6e0b-9418-5a89-beae-e5578e29dd61"
+      ],
+      "category": "single-document",
+      "degraded": false,
+      "diagnostics": {
+        "dense_candidates": 22,
+        "dense_error": null,
+        "fused_candidates": 22,
+        "lexical_candidates": 6,
+        "lexical_error": null
+      },
+      "error": null,
+      "evidence_count": 6,
+      "first_relevant_chunk_rank": 2,
+      "first_relevant_document_rank": 2,
+      "found_acceptable_chunk_ids": [
+        "712a6e0b-9418-5a89-beae-e5578e29dd61"
+      ],
+      "found_document_ids": [
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "found_relevant_chunk_ids": [
+        "76cb1469-54f6-58d2-8a16-5b4693b46577"
+      ],
+      "labelled": true,
+      "latency_ms": 21.167,
+      "missing_acceptable_chunk_ids": [],
+      "missing_document_ids": [],
+      "missing_relevant_chunk_ids": [],
+      "parent_expanded_count": 3,
+      "predicted_chunk_ids": [
+        "7969f3a2-0e99-5962-a721-9554d08e982a",
+        "76cb1469-54f6-58d2-8a16-5b4693b46577",
+        "efbf9201-40b3-5d35-99e4-49bd1c6230d5",
+        "712a6e0b-9418-5a89-beae-e5578e29dd61",
+        "b680cbbf-1166-5ce8-84b1-4a4c277e58a5",
+        "5dc872a5-a8be-5c9f-aeeb-1840c59621cd"
+      ],
+      "predicted_document_ids": [
+        "01000000-0000-0000-0000-00000000000b",
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "query": "wind turbine blade pitch anemometer nacelle rotor",
+      "query_id": "q-turbine-overview",
+      "relevant_chunk_ids": [
+        "76cb1469-54f6-58d2-8a16-5b4693b46577"
+      ],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "scope": {
+        "document_ids": null,
+        "origin": null
+      },
+      "status": "evaluated",
+      "tags": [
+        "smoke"
+      ],
+      "truncated": false
+    },
+    {
+      "acceptable_chunk_ids": [],
+      "category": "overlapping-candidates",
+      "degraded": false,
+      "diagnostics": {
+        "dense_candidates": 22,
+        "dense_error": null,
+        "fused_candidates": 22,
+        "lexical_candidates": 7,
+        "lexical_error": null
+      },
+      "error": null,
+      "evidence_count": 6,
+      "first_relevant_chunk_rank": 1,
+      "first_relevant_document_rank": 1,
+      "found_acceptable_chunk_ids": [],
+      "found_document_ids": [
+        "01000000-0000-0000-0000-00000000000b"
+      ],
+      "found_relevant_chunk_ids": [
+        "b7a79a14-2118-55a3-94b7-a21eae521854"
+      ],
+      "labelled": true,
+      "latency_ms": 20.276,
+      "missing_acceptable_chunk_ids": [],
+      "missing_document_ids": [],
+      "missing_relevant_chunk_ids": [],
+      "parent_expanded_count": 3,
+      "predicted_chunk_ids": [
+        "b7a79a14-2118-55a3-94b7-a21eae521854",
+        "bf400078-a871-525e-a0fb-6cecf1fa5fa6",
+        "648841bb-546f-5a5f-9900-337a74fd4789",
+        "b680cbbf-1166-5ce8-84b1-4a4c277e58a5",
+        "3645eb8b-5465-5a33-a394-9741347c762f",
+        "76cb1469-54f6-58d2-8a16-5b4693b46577"
+      ],
+      "predicted_document_ids": [
+        "01000000-0000-0000-0000-00000000000b",
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "query": "harbor ledger maintenance timber",
+      "query_id": "q-harbor-overlap",
+      "relevant_chunk_ids": [
+        "b7a79a14-2118-55a3-94b7-a21eae521854"
+      ],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-00000000000b"
+      ],
+      "scope": {
+        "document_ids": null,
+        "origin": null
+      },
+      "status": "evaluated",
+      "tags": [
+        "smoke"
+      ],
+      "truncated": false
+    },
+    {
+      "acceptable_chunk_ids": [],
+      "category": "scoped",
+      "degraded": false,
+      "diagnostics": {
+        "dense_candidates": 6,
+        "dense_error": null,
+        "fused_candidates": 6,
+        "lexical_candidates": 3,
+        "lexical_error": null
+      },
+      "error": null,
+      "evidence_count": 6,
+      "first_relevant_chunk_rank": 1,
+      "first_relevant_document_rank": 1,
+      "found_acceptable_chunk_ids": [],
+      "found_document_ids": [
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "found_relevant_chunk_ids": [
+        "b680cbbf-1166-5ce8-84b1-4a4c277e58a5"
+      ],
+      "labelled": true,
+      "latency_ms": 9.521,
+      "missing_acceptable_chunk_ids": [],
+      "missing_document_ids": [],
+      "missing_relevant_chunk_ids": [],
+      "parent_expanded_count": 2,
+      "predicted_chunk_ids": [
+        "b680cbbf-1166-5ce8-84b1-4a4c277e58a5",
+        "76cb1469-54f6-58d2-8a16-5b4693b46577",
+        "efbf9201-40b3-5d35-99e4-49bd1c6230d5",
+        "712a6e0b-9418-5a89-beae-e5578e29dd61",
+        "b1547046-3d62-5883-be2b-9fd3ac27687c",
+        "5dc872a5-a8be-5c9f-aeeb-1840c59621cd"
+      ],
+      "predicted_document_ids": [
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "query": "harbor maintenance timber",
+      "query_id": "q-scoped-turbine",
+      "relevant_chunk_ids": [
+        "b680cbbf-1166-5ce8-84b1-4a4c277e58a5"
+      ],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "scope": {
+        "document_ids": [
+          "01000000-0000-0000-0000-000000000002"
+        ],
+        "origin": null
+      },
+      "status": "evaluated",
+      "tags": [
+        "smoke"
+      ],
+      "truncated": false
+    },
+    {
+      "acceptable_chunk_ids": [],
+      "category": "semantic",
+      "degraded": false,
+      "diagnostics": {
+        "dense_candidates": 22,
+        "dense_error": null,
+        "fused_candidates": 22,
+        "lexical_candidates": 5,
+        "lexical_error": null
+      },
+      "error": null,
+      "evidence_count": 6,
+      "first_relevant_chunk_rank": 4,
+      "first_relevant_document_rank": 1,
+      "found_acceptable_chunk_ids": [],
+      "found_document_ids": [
+        "01000000-0000-0000-0000-000000000005"
+      ],
+      "found_relevant_chunk_ids": [
+        "40e1a66c-0f16-5628-a980-caa215e02c9f"
+      ],
+      "labelled": true,
+      "latency_ms": 20.49,
+      "missing_acceptable_chunk_ids": [],
+      "missing_document_ids": [],
+      "missing_relevant_chunk_ids": [],
+      "parent_expanded_count": 3,
+      "predicted_chunk_ids": [
+        "821d4d86-8e5e-5521-b2ce-e883fe4019eb",
+        "c980dfc5-290c-5aec-bc1d-ec92973c8104",
+        "b7a79a14-2118-55a3-94b7-a21eae521854",
+        "40e1a66c-0f16-5628-a980-caa215e02c9f",
+        "20f5951a-a5d7-50b4-a82d-9e145861cd6d",
+        "db7863f7-b69c-50ca-a62e-93dbc90c9cfb"
+      ],
+      "predicted_document_ids": [
+        "01000000-0000-0000-0000-000000000005",
+        "01000000-0000-0000-0000-00000000000b",
+        "01000000-0000-0000-0000-000000000008"
+      ],
+      "query": "espresso water temperature extraction brewing",
+      "query_id": "q-coffee-temperature",
+      "relevant_chunk_ids": [
+        "40e1a66c-0f16-5628-a980-caa215e02c9f"
+      ],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-000000000005"
+      ],
+      "scope": {
+        "document_ids": null,
+        "origin": null
+      },
+      "status": "evaluated",
+      "tags": [
+        "smoke"
+      ],
+      "truncated": false
+    },
+    {
+      "acceptable_chunk_ids": [],
+      "category": "semantic",
+      "degraded": false,
+      "diagnostics": {
+        "dense_candidates": 22,
+        "dense_error": null,
+        "fused_candidates": 22,
+        "lexical_candidates": 7,
+        "lexical_error": null
+      },
+      "error": null,
+      "evidence_count": 6,
+      "first_relevant_chunk_rank": 1,
+      "first_relevant_document_rank": 1,
+      "found_acceptable_chunk_ids": [],
+      "found_document_ids": [
+        "01000000-0000-0000-0000-000000000008"
+      ],
+      "found_relevant_chunk_ids": [
+        "8bd4f941-be18-5d2b-a70d-7dc54c6af59d"
+      ],
+      "labelled": true,
+      "latency_ms": 16.317,
+      "missing_acceptable_chunk_ids": [],
+      "missing_document_ids": [],
+      "missing_relevant_chunk_ids": [],
+      "parent_expanded_count": 3,
+      "predicted_chunk_ids": [
+        "8bd4f941-be18-5d2b-a70d-7dc54c6af59d",
+        "76cb1469-54f6-58d2-8a16-5b4693b46577",
+        "db7863f7-b69c-50ca-a62e-93dbc90c9cfb",
+        "ca233547-7404-54ff-bd3a-dcb617ebde0b",
+        "edcd47d4-ec35-533a-8c1c-7df574de6f64",
+        "712a6e0b-9418-5a89-beae-e5578e29dd61"
+      ],
+      "predicted_document_ids": [
+        "01000000-0000-0000-0000-000000000008",
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "query": "smoker bellows cool colony inspection hive",
+      "query_id": "q-bees-smoker",
+      "relevant_chunk_ids": [
+        "8bd4f941-be18-5d2b-a70d-7dc54c6af59d"
+      ],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-000000000008"
+      ],
+      "scope": {
+        "document_ids": null,
+        "origin": null
+      },
+      "status": "evaluated",
+      "tags": [
+        "smoke"
+      ],
+      "truncated": false
+    },
+    {
+      "acceptable_chunk_ids": [],
+      "category": "document-level-only",
+      "degraded": false,
+      "diagnostics": {
+        "dense_candidates": 22,
+        "dense_error": null,
+        "fused_candidates": 22,
+        "lexical_candidates": 5,
+        "lexical_error": null
+      },
+      "error": null,
+      "evidence_count": 6,
+      "first_relevant_chunk_rank": null,
+      "first_relevant_document_rank": 1,
+      "found_acceptable_chunk_ids": [],
+      "found_document_ids": [
+        "01000000-0000-0000-0000-00000000000b"
+      ],
+      "found_relevant_chunk_ids": [],
+      "labelled": true,
+      "latency_ms": 14.973,
+      "missing_acceptable_chunk_ids": [],
+      "missing_document_ids": [],
+      "missing_relevant_chunk_ids": [],
+      "parent_expanded_count": 3,
+      "predicted_chunk_ids": [
+        "b7a79a14-2118-55a3-94b7-a21eae521854",
+        "c980dfc5-290c-5aec-bc1d-ec92973c8104",
+        "821d4d86-8e5e-5521-b2ce-e883fe4019eb",
+        "40e1a66c-0f16-5628-a980-caa215e02c9f",
+        "20f5951a-a5d7-50b4-a82d-9e145861cd6d",
+        "efbf9201-40b3-5d35-99e4-49bd1c6230d5"
+      ],
+      "predicted_document_ids": [
+        "01000000-0000-0000-0000-00000000000b",
+        "01000000-0000-0000-0000-000000000005",
+        "01000000-0000-0000-0000-000000000002"
+      ],
+      "query": "harmonic constituents predict water level",
+      "query_id": "q-tides-document-only",
+      "relevant_chunk_ids": [],
+      "relevant_document_ids": [
+        "01000000-0000-0000-0000-00000000000b"
+      ],
+      "scope": {
+        "document_ids": null,
+        "origin": null
+      },
+      "status": "evaluated",
+      "tags": [
+        "smoke"
+      ],
+      "truncated": false
+    },
+    {
+      "acceptable_chunk_ids": [],
+      "category": "unanswerable-diagnostic",
+      "degraded": false,
+      "diagnostics": {
+        "dense_candidates": 22,
+        "dense_error": null,
+        "fused_candidates": 22,
+        "lexical_candidates": 0,
+        "lexical_error": null
+      },
+      "error": null,
+      "evidence_count": 6,
+      "first_relevant_chunk_rank": null,
+      "first_relevant_document_rank": null,
+      "found_acceptable_chunk_ids": [],
+      "found_document_ids": [],
+      "found_relevant_chunk_ids": [],
+      "labelled": false,
+      "latency_ms": 14.405,
+      "missing_acceptable_chunk_ids": [],
+      "missing_document_ids": [],
+      "missing_relevant_chunk_ids": [],
+      "parent_expanded_count": 4,
+      "predicted_chunk_ids": [
+        "3645eb8b-5465-5a33-a394-9741347c762f",
+        "7969f3a2-0e99-5962-a721-9554d08e982a",
+        "648841bb-546f-5a5f-9900-337a74fd4789",
+        "20f5951a-a5d7-50b4-a82d-9e145861cd6d",
+        "821d4d86-8e5e-5521-b2ce-e883fe4019eb",
+        "d76a1a16-887c-50fb-88b4-3dc6181711f5"
+      ],
+      "predicted_document_ids": [
+        "01000000-0000-0000-0000-00000000000b",
+        "01000000-0000-0000-0000-000000000005"
+      ],
+      "query": "quantum chromodynamics lattice",
+      "query_id": "q-no-match-diagnostic",
+      "relevant_chunk_ids": [],
+      "relevant_document_ids": [],
+      "scope": {
+        "document_ids": null,
+        "origin": null
+      },
+      "status": "evaluated",
+      "tags": [
+        "smoke"
+      ],
+      "truncated": false
+    }
+  ],
+  "retrieval_config": {
+    "child_chunk_overlap": 30,
+    "child_chunk_size": 150,
+    "dense_candidate_count": 30,
+    "evidence_token_budget": 4500,
+    "final_evidence_blocks": 6,
+    "lexical_candidate_count": 30,
+    "parent_target_size": 450,
+    "retrieval_max_results": 25,
+    "rrf_rank_constant": 60
+  },
+  "schema_version": 1,
+  "summary": {
+    "chunk_eligible_query_count": 6,
+    "chunk_hit_rate@1": 0.6666666666666666,
+    "chunk_hit_rate@10": 1.0,
+    "chunk_hit_rate@3": 0.8333333333333334,
+    "chunk_hit_rate@6": 1.0,
+    "chunk_mrr@1": 0.6666666666666666,
+    "chunk_mrr@10": 0.7916666666666666,
+    "chunk_mrr@3": 0.75,
+    "chunk_mrr@6": 0.7916666666666666,
+    "chunk_recall@1": 0.6666666666666666,
+    "chunk_recall@10": 1.0,
+    "chunk_recall@3": 0.75,
+    "chunk_recall@6": 1.0,
+    "degraded_retrieval_query_count": 0,
+    "document_eligible_query_count": 6,
+    "document_hit_rate@1": 0.8333333333333334,
+    "document_hit_rate@10": 1.0,
+    "document_hit_rate@3": 1.0,
+    "document_hit_rate@6": 1.0,
+    "document_mrr@1": 0.8333333333333334,
+    "document_mrr@10": 0.9166666666666666,
+    "document_mrr@3": 0.9166666666666666,
+    "document_mrr@6": 0.9166666666666666,
+    "document_recall@1": 0.8333333333333334,
+    "document_recall@10": 1.0,
+    "document_recall@3": 1.0,
+    "document_recall@6": 1.0,
+    "evaluated_query_count": 8,
+    "evidence_count_distribution": {
+      "by_count": {
+        "6": 8
+      },
+      "max": 6,
+      "mean": 6.0,
+      "min": 6
+    },
+    "failed_query_count": 0,
+    "labelled_query_count": 7,
+    "latency_ms": {
+      "count": 8,
+      "method": "nearest-rank",
+      "p50": 16.317,
+      "p95": 21.17
+    },
+    "parent_expanded_evidence_count": 26,
+    "query_count": 8,
+    "truncated_evidence_query_count": 0,
+    "unlabelled_query_count": 1,
+    "zero_result_labelled_query_count": 0,
+    "zero_result_query_count": 0
+  }
+}
