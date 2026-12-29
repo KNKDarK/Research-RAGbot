@@ -96,3 +96,40 @@ capability states, CLI A/B + incomparable comparison, fixture
 determinism. Real local-model scoring remains **unverified** in
 this sandbox (no package/model; installs/downloads out of scope);
 fake-provider results are not presented as reranker quality.
+
+## Hardening pass (offline / packaging / CPU bounds)
+
+Closes the remaining gaps without changing the pipeline shape:
+
+- **Strictly offline loading.** New `RAG_RERANKER_MODEL_PATH`:
+  the loader receives only this validated local directory
+  (config.json + weights + tokenizer files required);
+  `RAG_RERANKER_MODEL` is metadata and is never passed to a
+  loader, so bare names cannot trigger hub downloads. Loader
+  kwargs are signature-adapted (`trust_remote_code=False`
+  always when supported, `local_files_only=True` when
+  supported); no global HF_/TRANSFORMERS environment mutation.
+  Availability/readiness are cheap stat/spec checks whose errors
+  never contain absolute paths. Load failures latch (no
+  per-request reload); `close()` releases the model.
+- **Optional packaging.** `sentence-transformers` lives only in
+  the `rerank` extra (`uv sync --extra rerank`); the lockfile was
+  regenerated with uv (metadata resolution only — nothing
+  installed here). Normal installs/tests never import it.
+- **Conservative CPU defaults:** enabled=false,
+  candidates=12, batch=4, concurrency=1 (validated 1..4,
+  bounded semaphore around inference). Empty/single-candidate
+  sets bypass inference. Inputs are truncation-bounded via the
+  model's tokenizer/max_length when available, else a 4096-char
+  cap (documented as characters, not tokens).
+- **A/B labelling:** comparisons carry `comparison_kind`:
+  `reproducibility` (identical), `configuration_ab` (same
+  dataset, different config), `incomparable` (dataset differs).
+  The committed Phase 5A smoke baseline remains untouched and
+  comparable for disabled runs.
+- **Verification:** mocked-runtime tests pin loader kwargs
+  (local dir only, offline flags), no-env-mutation, artifact
+  validation, latch, truncation, concurrency bound, and
+  single-candidate bypass; a guarded real-model integration
+  test skips cleanly without runtime/artifacts. Real BGE
+  quality remains unverified until run on a real labelled set.

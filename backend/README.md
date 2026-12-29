@@ -206,8 +206,10 @@ Retrieval settings (Phase 4A):
 | `RAG_RRF_RANK_CONSTANT` | `60` | Reciprocal-rank fusion constant k (must be > 0). |
 | `RAG_RERANKER_ENABLED` | `false` | Phase 5B: opt-in cross-encoder reranking (needs optional `sentence-transformers`); failures fall back to RRF with degraded diagnostics. |
 | `RAG_RERANKER_MODEL` | `BAAI/bge-reranker-v2-m3` | Local cross-encoder model id (loaded lazily on first use when enabled). |
-| `RAG_RERANK_CANDIDATES` | `20` | Phase 5B: bounded top-N revalidated candidates reranked per search (> 0). |
-| `RAG_RERANK_BATCH_SIZE` | `16` | Phase 5B: cross-encoder scoring batch size (1..1024). |
+| `RAG_RERANK_CANDIDATES` | `12` | Phase 5B: bounded top-N revalidated candidates reranked per search (> 0). |
+| `RAG_RERANK_BATCH_SIZE` | `4` | Phase 5B: cross-encoder scoring batch size (1..1024). |
+| `RAG_RERANK_CONCURRENCY` | `1` | Phase 5B: max concurrent model invocations (1..4; default fully serialised CPU inference). |
+| `RAG_RERANKER_MODEL_PATH` | *(unset)* | Phase 5B hardening: explicit local model directory (offline snapshot). Required for enabled reranking to be available; never record/expose it in reports. |
 | `RAG_RETRIEVAL_MAX_RESULTS` | `25` | Server-side cap on evidence items (1..100; larger requests are capped). |
 | `RAG_LLM_MODEL` | *(unset)* | Exact installed generation-model tag (`ollama list`). Never defaulted/invented/pulled; required only for chat answers. |
 | `RAG_GENERATION_TIMEOUT_SECONDS` | `120` | Generation request/stream timeout (> 0). |
@@ -540,20 +542,59 @@ Semantics and safety:
   applied), and a `rerank` timing entry. Readiness gains a
   `reranking` capability (`not_configured` / `ready` /
   `unavailable`) that never gates overall readiness.
-- **Lazy model load.** The provider checks only whether the
-  optional `sentence-transformers` package is importable;
-  deploying it is your explicit choice, e.g.
-  `pip install sentence-transformers` — no code path here installs
-  or downloads anything, and startup/construction never load the
-  model. When you enable reranking, the library may fetch the
-  configured model on first use on *your* machine.
+- **Strictly offline local model (hardening).** Enabling
+  reranking never fetches anything. The provider loads *only* from
+  the explicit local directory in `RAG_RERANKER_MODEL_PATH`
+  (validated to contain `config.json`, weights, and tokenizer
+  files); `RAG_RERANKER_MODEL` is identity/metadata and is never
+  handed to a loader, so a bare model name cannot trigger a hub
+  lookup. Loader calls pass `trust_remote_code=False` (and
+  `local_files_only=True` when supported), mutate no global
+  environment, and load lazily on first scoring use. A load
+  failure is latched — later calls fail fast instead of retrying
+  per query (restart the process after fixing local artifacts).
 
 A/B evaluation (Phase 5A harness): run the same dataset with
-reranking off and on, then compare. The comparison verdict will be
-**incomparable by design** (config differs — the diff is printed
-prominently) with per-metric deltas and per-query
-improved/regressed lists for inspection; read the deltas as an A/B
-result, not as a like-for-like regression verdict.
+reranking off and on, then compare. Identical configs are labelled
+`comparison_kind: "reproducibility"`; same-dataset runs with
+different reranker settings are labelled
+`comparison_kind: "configuration_ab"` (verdict still
+`incomparable` — the diff is printed prominently) with per-metric
+deltas and per-query improved/regressed lists for inspection; read
+the deltas as an A/B result, not a reproducibility verdict.
+
+Enabling real reranking is a manual, offline operator setup:
+
+```bash
+# 1. Optional heavy runtime (NOT part of the normal install; the
+#    backend and tests run without it):
+uv sync --extra rerank            # or: pip install ".[rerank]"
+
+# 2. Manually download a model snapshot OUTSIDE the application,
+#    e.g.:  huggingface-cli download BAAI/bge-reranker-v2-m3 \
+#             --local-dir /path/to/local-model
+#    (any equivalent manual copy works; the app never downloads)
+
+# 3. Point the backend at the local directory and enable:
+RAG_RERANKER_ENABLED=true
+RAG_RERANKER_MODEL_PATH=/path/to/local-model
+```
+
+CPU bounds (defaults): at most `RAG_RERANK_CANDIDATES=12`
+candidates scored per search, in batches of
+`RAG_RERANK_BATCH_SIZE=4`, with at most `RAG_RERANK_CONCURRENCY=1`
+model invocation in flight (1..4). Scoring is synchronous local
+CPU inference; empty/single-candidate candidate sets never invoke
+the model. Input length is bounded before inference with the
+model's own tokenizer/`max_length` when available (otherwise a
+deterministic 4096-character cap) — word-token estimates are not
+tokenizer counts. A real-model smoke check (skips cleanly without
+the runtime or local directory):
+
+```bash
+RAG_RERANKER_MODEL_PATH=/path/to/local-model \
+  uv run pytest -q tests/integration/test_reranking_integration.py
+```
 
 ```bash
 # Baseline (reranking off — the default):
@@ -574,9 +615,13 @@ uv run python -m ragbot.evaluate --rerank --output artifacts/ab-on.json
 
 Limitations: the real local cross-encoder path is **unverified**
 in the sandbox (no `sentence-transformers`, no model, no
-downloads); unit/integration tests use scripted fakes. Reranking
-scores child-chunk text only; parent expansion still happens
-afterwards in evidence construction, unchanged.
+downloads); unit tests use a mocked runtime (asserting loader
+kwargs, offline behaviour, latch, truncation, concurrency) plus
+scripted fakes, and the integration test above self-skips without
+prerequisites — a skip is not verification, and no real BGE
+quality is claimed from any synthetic result. Reranking scores
+child-chunk text only; parent expansion still happens afterwards
+in evidence construction, unchanged.
 
 ## Tests and checks
 

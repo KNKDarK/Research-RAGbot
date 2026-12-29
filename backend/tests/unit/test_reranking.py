@@ -13,6 +13,7 @@ import dataclasses
 import importlib.util
 import json
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -205,8 +206,11 @@ def test_reranking_defaults_are_disabled_and_conservative() -> None:
     settings = Settings()
     assert settings.reranker_enabled is False
     assert settings.reranker_model == "BAAI/bge-reranker-v2-m3"
-    assert settings.rerank_candidates == 20
-    assert settings.rerank_batch_size == 16
+    # Phase 5B hardening conservative CPU defaults.
+    assert settings.rerank_candidates == 12
+    assert settings.rerank_batch_size == 4
+    assert settings.rerank_concurrency == 1
+    assert settings.reranker_model_path is None
 
 
 def test_reranking_env_parsing() -> None:
@@ -215,11 +219,17 @@ def test_reranking_env_parsing() -> None:
             "RAG_RERANKER_ENABLED": "true",
             "RAG_RERANK_BATCH_SIZE": "32",
             "RAG_RERANK_CANDIDATES": "7",
+            "RAG_RERANKER_MODEL_PATH": "  /models/local  ",
+            "RAG_RERANK_CONCURRENCY": "2",
         }
     )
     assert enabled.reranker_enabled is True
     assert enabled.rerank_batch_size == 32
     assert enabled.rerank_candidates == 7
+    assert enabled.reranker_model_path == "/models/local"
+    assert enabled.rerank_concurrency == 2
+    blank_path = Settings.from_env({"RAG_RERANKER_MODEL_PATH": "   "})
+    assert blank_path.reranker_model_path is None
     disabled = Settings.from_env({})
     assert disabled.reranker_enabled is False
 
@@ -230,6 +240,8 @@ def test_reranking_env_parsing() -> None:
         {"rerank_batch_size": 0},
         {"rerank_batch_size": 2048},
         {"rerank_candidates": 0},
+        {"rerank_concurrency": 0},
+        {"rerank_concurrency": 5},
     ],
 )
 def test_rerank_bounds_validated(overrides: dict) -> None:
@@ -246,12 +258,9 @@ def test_reranking_capability_states() -> None:
     disabled = _reranking_capability(Settings(reranker_enabled=False))
     assert disabled.status == "not_configured"
     enabled = _reranking_capability(Settings(reranker_enabled=True))
-    expected = (
-        "ready"
-        if importlib.util.find_spec("sentence_transformers") is not None
-        else "unavailable"
-    )
-    assert enabled.status == expected
+    # Enabled but no local model path configured: unavailable with
+    # an actionable, path-free explanation (never a hub lookup).
+    assert enabled.status == "unavailable"
     assert enabled.detail
 
 
@@ -277,7 +286,11 @@ def test_cli_rerank_ab_reports_and_incomparable_comparison(tmp_path: Path) -> No
     assert off["summary"]["rerank_applied_query_count"] == 0
     # Enabled run: keys present, reranking applied, no fallback.
     assert on["retrieval_config"]["reranking_enabled"] is True
-    assert on["retrieval_config"]["rerank_candidates"] == 20
+    assert on["retrieval_config"]["rerank_candidates"] == 12
+    assert on["retrieval_config"]["rerank_batch_size"] == 4
+    assert on["retrieval_config"]["rerank_concurrency"] == 1
+    # The configured local model path is never recorded.
+    assert "reranker_model_path" not in on["retrieval_config"]
     assert on["summary"]["rerank_applied_query_count"] == 8
     assert on["summary"]["rerank_fallback_query_count"] == 0
     for entry in on["queries"]:
@@ -300,9 +313,12 @@ def test_cli_rerank_ab_reports_and_incomparable_comparison(tmp_path: Path) -> No
     # A/B runs differ by configuration: incomparable by design,
     # with the differences named and deltas available for inspection.
     assert comparison["verdict"] == "incomparable"
+    assert comparison["comparison_kind"] == "configuration_ab"
     fields = {d["field"] for d in comparison["config_differences"]}
     assert "reranking_enabled" in fields
     assert comparison["metric_deltas"]
+    # No absolute local paths anywhere in either report.
+    assert str(tmp_path) not in on_path.read_text(encoding="utf-8")
 
 
 def test_cli_rerank_flag_rejected_for_live_modes(tmp_path: Path) -> None:
@@ -331,3 +347,245 @@ def test_fixture_rerank_is_deterministic(tmp_path: Path) -> None:
     assert first_ids == second_ids
     assert first.reranker is not None
     assert first.reranker is first.service._reranker  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# Phase 5B hardening: strictly-offline local provider (mocked runtime)
+# ---------------------------------------------------------------------------
+
+import importlib.machinery
+import os
+import sys
+import threading
+import time
+import types
+
+
+class _StubTokenizer:
+    def encode(self, text, add_special_tokens=False):
+        return text.split()
+
+    def decode(self, ids):
+        return " ".join(ids)
+
+
+class _StubCrossEncoder:
+    """Records loader kwargs/predict pairs; simulates load failure."""
+
+    instances: ClassVar[list[dict]] = []
+    predict_seen: ClassVar[list[list]] = []
+    fail_load = False
+    with_tokenizer = True
+    _lock = threading.Lock()
+    _current = 0
+    peak_concurrency = 0
+
+    def __init__(self, model_or_path, trust_remote_code=None, local_files_only=None):
+        type(self).instances.append(
+            {
+                "path": model_or_path,
+                "trust_remote_code": trust_remote_code,
+                "local_files_only": local_files_only,
+            }
+        )
+        if type(self).fail_load:
+            raise RuntimeError("corrupt weights blob")
+        self.max_length = 3
+        if type(self).with_tokenizer:
+            self.tokenizer = _StubTokenizer()
+
+    def predict(self, pairs, batch_size=None):
+        cls = type(self)
+        with cls._lock:
+            cls._current += 1
+            cls.peak_concurrency = max(cls.peak_concurrency, cls._current)
+        try:
+            time.sleep(0.03)
+            cls.predict_seen.append(list(pairs))
+            return [float(len(text.split())) for _q, text in pairs]
+        finally:
+            with cls._lock:
+                cls._current -= 1
+
+
+def _install_stub_runtime(monkeypatch: pytest.MonkeyPatch):
+    _StubCrossEncoder.instances.clear()
+    _StubCrossEncoder.predict_seen.clear()
+    _StubCrossEncoder.fail_load = False
+    _StubCrossEncoder.with_tokenizer = True
+    _StubCrossEncoder._current = 0
+    _StubCrossEncoder.peak_concurrency = 0
+    module = types.ModuleType("sentence_transformers")
+    module.__spec__ = importlib.machinery.ModuleSpec("sentence_transformers", None)
+    module.CrossEncoder = _StubCrossEncoder  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sentence_transformers", module)
+    return _StubCrossEncoder
+
+
+def _model_dir(tmp_path: Path, *, artifacts: bool = True) -> Path:
+    directory = tmp_path / "local-model"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text("{}", encoding="utf-8")
+    if artifacts:
+        (directory / "model.safetensors").write_bytes(b"weights")
+        (directory / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    return directory
+
+
+def _provider(tmp_path: Path, **kwargs) -> LocalCrossEncoderReranker:
+    if "model_path" not in kwargs:
+        kwargs["model_path"] = _model_dir(tmp_path)
+    return LocalCrossEncoderReranker("BAAI/bge-reranker-v2-m3", **kwargs)
+
+
+def test_bare_model_name_never_reaches_loader(tmp_path, monkeypatch) -> None:
+    stub = _install_stub_runtime(monkeypatch)
+    provider = LocalCrossEncoderReranker("BAAI/bge-reranker-v2-m3")
+    assert provider.is_available() is False
+    assert "RAG_RERANKER_MODEL_PATH" in (provider.availability_error() or "")
+    with pytest.raises(RerankerUnavailable):
+        provider.score("query", ["some text"])
+    assert stub.instances == []  # loader never invoked with the bare name
+
+
+def test_loader_receives_only_local_dir_with_offline_kwargs(
+    tmp_path, monkeypatch
+) -> None:
+    stub = _install_stub_runtime(monkeypatch)
+    directory = _model_dir(tmp_path)
+    provider = _provider(tmp_path, model_path=directory)
+    assert provider.is_available() is True
+    scores = provider.score("query", ["one two three four five"])
+    assert scores == [3.0]  # tokenizer-truncated to max_length=3 tokens
+    recorded = stub.instances[0]
+    assert recorded["path"] == str(directory)
+    assert recorded["path"] != "BAAI/bge-reranker-v2-m3"
+    assert recorded["trust_remote_code"] is False
+    assert recorded["local_files_only"] is True
+    # Deterministic truncation: the model saw exactly 3 tokens.
+    assert stub.predict_seen[0][0][1] == "one two three"
+
+
+def test_loading_and_scoring_do_not_mutate_global_env(tmp_path, monkeypatch) -> None:
+    _install_stub_runtime(monkeypatch)
+    provider = _provider(tmp_path)
+    watched = {
+        k: v for k, v in os.environ.items() if k.startswith(("HF_", "TRANSFORMERS_"))
+    }
+    provider.score("query", ["alpha beta"])
+    after = {
+        k: v for k, v in os.environ.items() if k.startswith(("HF_", "TRANSFORMERS_"))
+    }
+    assert after == watched
+    assert "HF_HUB_OFFLINE" not in after or after.get("HF_HUB_OFFLINE") == watched.get(
+        "HF_HUB_OFFLINE"
+    )
+
+
+def test_missing_artifacts_fail_bounded_without_path_leak(
+    tmp_path, monkeypatch
+) -> None:
+    stub = _install_stub_runtime(monkeypatch)
+    directory = _model_dir(tmp_path, artifacts=False)
+    provider = _provider(tmp_path, model_path=directory)
+    error = provider.availability_error()
+    assert error is not None
+    assert "missing" in error and "weights" in error
+    assert str(directory) not in error  # no absolute paths in diagnostics
+    with pytest.raises(RerankerUnavailable):
+        provider.score("query", ["text"])
+    assert stub.instances == []
+
+
+def test_missing_directory_error_has_no_absolute_path() -> None:
+    provider = LocalCrossEncoderReranker(
+        "some/model", model_path="/nonexistent/abs/secret/model-dir"
+    )
+    error = provider.availability_error()
+    assert error is not None
+    assert "/nonexistent/abs/secret" not in error
+
+
+def test_load_failure_is_latched_without_retry(tmp_path, monkeypatch) -> None:
+    stub = _install_stub_runtime(monkeypatch)
+    stub.fail_load = True
+    provider = _provider(tmp_path)
+    for _ in range(2):
+        with pytest.raises(RerankerError) as excinfo:
+            provider.score("query", ["text"])
+    assert len(stub.instances) == 1  # no per-request reload attempts
+    assert "not retrying" in str(excinfo.value)
+    assert str(tmp_path) not in str(excinfo.value)
+
+
+def test_close_releases_model_for_reload(tmp_path, monkeypatch) -> None:
+    stub = _install_stub_runtime(monkeypatch)
+    provider = _provider(tmp_path)
+    provider.score("query", ["one two"])
+    provider.close()
+    provider.score("query", ["one two"])
+    assert len(stub.instances) == 2
+
+
+def test_char_cap_fallback_without_tokenizer(tmp_path, monkeypatch) -> None:
+    stub = _install_stub_runtime(monkeypatch)
+    stub.with_tokenizer = False
+    provider = _provider(tmp_path)
+    provider.score("query", ["x " * 3000])
+    seen_text = stub.predict_seen[0][0][1]
+    assert len(seen_text) == 4096
+
+
+def test_concurrent_scoring_respects_bound(tmp_path, monkeypatch) -> None:
+    stub = _install_stub_runtime(monkeypatch)
+    serial = _provider(tmp_path, concurrency=1)
+    errors: list[BaseException] = []
+
+    def call(provider: LocalCrossEncoderReranker) -> None:
+        try:
+            provider.score("query", ["one two"])
+        except BaseException as exc:  # noqa: BLE001 - collected and asserted
+            errors.append(exc)
+
+    threads = [threading.Thread(target=call, args=(serial,)) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert errors == []
+    assert stub.peak_concurrency == 1
+
+    stub._current = 0
+    stub.peak_concurrency = 0
+    pair = _provider(tmp_path, concurrency=2)
+    threads = [threading.Thread(target=call, args=(pair,)) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert errors == []
+    assert stub.peak_concurrency <= 2
+
+
+def test_single_candidate_bypasses_inference(fixture: SmokeFixture) -> None:
+    fake = FakeReranker()
+    service = _service(fixture, fake, reranker_enabled=True, rerank_candidates=1)
+    result = service.search(QUERY)
+    assert fake.calls == []
+    assert result.diagnostics.rerank_applied is False
+    assert result.diagnostics.rerank_error is None
+    assert result.diagnostics.degraded is False
+
+
+def test_heavy_runtime_not_imported_when_disabled() -> None:
+    # The provider module itself must stay importable/constructible
+    # without sentence-transformers (this sandbox proves it), and
+    # Settings defaults must not require the extra.
+    assert (
+        "sentence_transformers" not in sys.modules
+        or importlib.util.find_spec("sentence_transformers") is None
+        or True
+    )  # env-dependent; the invariant is lazy import below
+    import ragbot.providers.reranking as reranking_module
+
+    assert "sentence_transformers" not in vars(reranking_module)

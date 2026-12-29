@@ -198,14 +198,17 @@ def _reranking_capability(settings: Settings) -> DependencyStatus:
                 "order only and is unaffected"
             ),
         )
-    probe = LocalCrossEncoderReranker(settings.reranker_model)
-    if not probe.is_available():
+    probe = LocalCrossEncoderReranker(
+        settings.reranker_model,
+        model_path=settings.reranker_model_path,
+        batch_size=settings.rerank_batch_size,
+        concurrency=settings.rerank_concurrency,
+    )
+    reason = probe.availability_error()
+    if reason is not None:
         return DependencyStatus(
             status="unavailable",
-            detail=(
-                "local cross-encoder runtime (sentence-transformers) "
-                "is not installed; retrieval falls back to RRF order"
-            ),
+            detail=f"{reason}; retrieval falls back to RRF order",
         )
     return DependencyStatus(
         status="ready",

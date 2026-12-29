@@ -28,3 +28,24 @@
 - [x] Full battery green; legacy untouched; no GPU/UI/reasoning/
       ranking-default changes; live local-model path unverified
       in sandbox (no package/model/downloads)
+
+## Hardening pass
+
+- [x] `RAG_RERANKER_MODEL_PATH` required for availability; bare
+      model names never reach a loader; artifact validation
+      (config/weights/tokenizer) with path-free bounded errors
+- [x] Signature-adapted offline loader kwargs
+      (`trust_remote_code=False`, `local_files_only=True` when
+      supported); no global env mutation; lazy load + failure latch
+- [x] Optional `rerank` extra in pyproject; uv lockfile updated
+      (resolution only); normal install/tests need no heavy runtime
+- [x] Defaults: enabled=false, candidates=12, batch=4,
+      concurrency=1 (1..4); bounded-semaphore inference;
+      single-candidate bypass; tokenizer truncation + char cap
+- [x] `comparison_kind` labelling (reproducibility /
+      configuration_ab / incomparable); 5A baseline untouched
+- [x] Mocked-runtime offline tests + guarded real-model
+      integration test (skips cleanly; unverified here)
+- [x] Docs: README offline setup (manual model acquisition),
+      defaults/concurrency/truncation, A/B kinds, integration
+      command; `.env.example`; root README status

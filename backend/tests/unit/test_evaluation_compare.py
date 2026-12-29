@@ -185,3 +185,32 @@ def test_missing_metric_in_one_report_skips_row() -> None:
     current["summary"] = {"query_count": 0}
     comparison = compare_reports(baseline, current)
     assert comparison["metric_deltas"] == []
+
+
+def test_comparison_kind_reproducibility_for_identical_runs() -> None:
+    comparison = compare_reports(_report(), _report())
+    assert comparison["comparison_kind"] == "reproducibility"
+    assert comparison["comparable"] is True
+
+
+def test_comparison_kind_configuration_ab_for_reranker_toggle() -> None:
+    baseline = _report(config={"rrf_rank_constant": 60})
+    current = _report(
+        config={
+            "rrf_rank_constant": 60,
+            "reranking_enabled": True,
+            "reranker_model": "BAAI/bge-reranker-v2-m3",
+            "rerank_candidates": 12,
+        }
+    )
+    comparison = compare_reports(baseline, current)
+    assert comparison["comparison_kind"] == "configuration_ab"
+    assert comparison["dataset_compatible"] is True
+    assert comparison["comparable"] is False
+
+
+def test_comparison_kind_incomparable_for_dataset_mismatch() -> None:
+    comparison = compare_reports(
+        _report(content_hash="hash-1"), _report(content_hash="hash-2")
+    )
+    assert comparison["comparison_kind"] == "incomparable"

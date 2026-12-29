@@ -24,6 +24,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Phase 5B hardening: heavy local-reranker runtime stays OPTIONAL.
+# Normal installation (and every test) must not require it; the
+# provider imports it lazily only when reranking is enabled with a
+# configured local model directory. Install with:
+#   uv sync --extra rerank        (or: pip install ".[rerank]")
+rerank = [
+    "sentence-transformers>=3,<6",
+]
 dev = [
     "httpx>=0.27,<1.0",
     "mypy>=1.11,<3.0",

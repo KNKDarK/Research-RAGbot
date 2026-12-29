@@ -287,6 +287,9 @@ class FakeReranker:
     def is_available(self) -> bool:
         return self.available
 
+    def availability_error(self) -> str | None:
+        return None if self.available else "fake reranker marked unavailable"
+
     def score(self, query: str, texts: Sequence[str]) -> list[float]:
         self.calls.append((query, list(texts)))
         if self._fail_with is not None:

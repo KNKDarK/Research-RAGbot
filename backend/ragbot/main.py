@@ -93,7 +93,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     reranker = (
         LocalCrossEncoderReranker(
             settings.reranker_model,
+            model_path=settings.reranker_model_path,
             batch_size=settings.rerank_batch_size,
+            concurrency=settings.rerank_concurrency,
         )
         if settings.reranker_enabled
         else None

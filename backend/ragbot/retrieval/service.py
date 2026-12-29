@@ -324,6 +324,10 @@ class RetrievalService:
             return candidates, False, 0, None
         if not candidates:
             return candidates, False, 0, None
+        if min(self._settings.rerank_candidates, len(candidates)) <= 1:
+            # Zero/one scorable candidates: ordering cannot change,
+            # so inference is bypassed entirely (model never loads).
+            return candidates, False, 0, None
         if self._reranker is None:
             return (
                 candidates,
@@ -336,15 +340,14 @@ class RetrievalService:
         tail = candidates[top_n:]
         try:
             if not self._reranker.is_available():
-                return (
-                    candidates,
-                    False,
-                    0,
-                    (
-                        "reranker is unavailable (local cross-encoder runtime "
-                        "not installed); keeping RRF order"
-                    ),
+                reason_fn = getattr(self._reranker, "availability_error", None)
+                reason = reason_fn() if callable(reason_fn) else None
+                detail = (
+                    reason
+                    if isinstance(reason, str) and reason
+                    else "reranker is unavailable; keeping RRF order"
                 )
+                return candidates, False, 0, _bounded_error(RuntimeError(detail))
             raw_scores = self._reranker.score(
                 query, [candidate.chunk.text for candidate in head]
             )

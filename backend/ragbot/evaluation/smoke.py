@@ -254,6 +254,9 @@ class SmokeReranker:
     def is_available(self) -> bool:
         return self.available
 
+    def availability_error(self) -> str | None:
+        return None if self.available else "smoke reranker marked unavailable"
+
     def score(self, query: str, texts: Sequence[str]) -> list[float]:
         self.calls.append((query, list(texts)))
         query_tokens = set(_TOKEN_RE.findall(query.lower()))

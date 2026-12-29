@@ -142,6 +142,7 @@ def retrieval_config_from_settings(settings: Settings) -> dict[str, Any]:
                 "reranker_model": settings.reranker_model,
                 "rerank_candidates": settings.rerank_candidates,
                 "rerank_batch_size": settings.rerank_batch_size,
+                "rerank_concurrency": settings.rerank_concurrency,
             }
         )
     return config
@@ -499,6 +500,18 @@ def compare_reports(
         reasons.append(f"active index identity differs in: {fields}")
 
     comparable = dataset_compatible and not config_differences and not index_differences
+    # Phase 5B hardening: label the comparison kind explicitly.
+    # "reproducibility" = same dataset+config+index (comparable);
+    # "configuration_ab" = same dataset, deliberately different
+    # reranker/retrieval configuration or index (deltas are an A/B
+    # inspection aid, not a reproducibility verdict);
+    # "incomparable" = dataset identity itself differs.
+    if not dataset_compatible:
+        comparison_kind = "incomparable"
+    elif comparable:
+        comparison_kind = "reproducibility"
+    else:
+        comparison_kind = "configuration_ab"
 
     baseline_summary = baseline.get("summary") or {}
     current_summary = current.get("summary") or {}
@@ -569,6 +582,7 @@ def compare_reports(
         "schema_version": REPORT_SCHEMA_VERSION,
         "generated_at": generated_at.isoformat(),
         "comparable": comparable,
+        "comparison_kind": comparison_kind,
         "verdict": "comparable" if comparable else "incomparable",
         "incomparability_reasons": reasons,
         "dataset_compatible": dataset_compatible,

@@ -51,3 +51,19 @@
 5. Evaluation: metrics/runner fields, smoke fake reranker,
    CLI `--rerank` + sqlite/live wiring.
 6. Tests (fakes + suite), docs/specs, battery, commit.
+
+## Hardening implementation notes
+
+- Defaults changed deliberately (candidates 20→12, batch 16→4)
+  per conservative-CPU requirement; only this phase's own new
+  default assertions were updated — no production behaviour for
+  disabled reranking changes, and the committed 5A baseline
+  (disabled shape) still compares as `reproducibility`.
+- Offline guarantee is structural (loader receives only a
+  validated local directory; signature-adapted offline kwargs)
+  rather than env-var based, because the installed
+  sentence-transformers version cannot be inspected in this
+  sandbox (installing it was out of scope).
+- `uv lock` was run for metadata resolution only; the `rerank`
+  extra's packages were not installed or downloaded as wheels
+  for execution here.

@@ -84,7 +84,13 @@ class Settings:
     # enabling it by default would degrade every search on machines
     # without the local cross-encoder runtime/model.
     reranker_enabled: bool = False
-    rerank_batch_size: int = 16
+    # Phase 5B hardening: strictly offline local model directory.
+    # None means "not configured": with reranking enabled the
+    # provider is unavailable (RRF fallback) — a bare model name is
+    # never handed to a loader that could reach a model hub.
+    reranker_model_path: str | None = None
+    rerank_batch_size: int = 4
+    rerank_concurrency: int = 1
     runtime_provider: str = "ollama"
     execution_mode: ExecutionMode = ExecutionMode.AUTO
     environment: str = "development"
@@ -100,7 +106,7 @@ class Settings:
     parent_target_size: int = 1200
     dense_candidates: int = 30
     lexical_candidates: int = 30
-    rerank_candidates: int = 20
+    rerank_candidates: int = 12
     final_evidence_blocks: int = 6
     evidence_token_budget: int = 4500
     # Phase 4A hybrid retrieval: RRF rank constant and the conservative
@@ -194,6 +200,18 @@ class Settings:
         object.__setattr__(
             self, "qdrant_url", _validate_url("qdrant_url", self.qdrant_url)
         )
+        if self.reranker_model_path is not None:
+            stripped_path = self.reranker_model_path.strip()
+            object.__setattr__(
+                self,
+                "reranker_model_path",
+                stripped_path or None,
+            )
+        if not 1 <= self.rerank_concurrency <= 4:
+            raise ConfigurationError(
+                "rerank_concurrency must be between 1 and 4 (bounded "
+                f"local CPU inference), got {self.rerank_concurrency}"
+            )
         object.__setattr__(self, "data_dir", Path(self.data_dir).expanduser())
         for field_name in ("database_path", "files_dir", "runtime_dir"):
             value = getattr(self, field_name)
@@ -457,7 +475,9 @@ class Settings:
                 or "BAAI/bge-reranker-v2-m3"
             ),
             reranker_enabled=get_bool("RAG_RERANKER_ENABLED", False),
-            rerank_batch_size=get_int("RAG_RERANK_BATCH_SIZE", 16),
+            reranker_model_path=(get_str("RAG_RERANKER_MODEL_PATH", "") or None),
+            rerank_batch_size=get_int("RAG_RERANK_BATCH_SIZE", 4),
+            rerank_concurrency=get_int("RAG_RERANK_CONCURRENCY", 1),
             runtime_provider=get_str("RAG_RUNTIME_PROVIDER", "ollama") or "ollama",
             execution_mode=execution_mode,
             environment=get_str("RAG_ENV", "development") or "development",
@@ -474,7 +494,7 @@ class Settings:
             parent_target_size=get_int("RAG_PARENT_TARGET_SIZE", 1200),
             dense_candidates=get_int("RAG_DENSE_CANDIDATES", 30),
             lexical_candidates=get_int("RAG_LEXICAL_CANDIDATES", 30),
-            rerank_candidates=get_int("RAG_RERANK_CANDIDATES", 20),
+            rerank_candidates=get_int("RAG_RERANK_CANDIDATES", 12),
             final_evidence_blocks=get_int("RAG_FINAL_EVIDENCE_BLOCKS", 6),
             evidence_token_budget=get_int("RAG_EVIDENCE_TOKEN_BUDGET", 4500),
             rrf_rank_constant=get_int("RAG_RRF_RANK_CONSTANT", 60),
