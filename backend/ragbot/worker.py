@@ -27,6 +27,9 @@ import time
 from ragbot.config import Settings
 from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import build_worker
+from ragbot.runtime.leases import LeaseBackgroundGate
+from ragbot.runtime.metrics import RuntimeMetrics
+from ragbot.storage.runtime_leases import RuntimeLeaseRepository
 
 logger = logging.getLogger("ragbot.worker")
 
@@ -48,7 +51,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parse_worker = build_worker(settings)
     # Share the parsing worker's initialized Database handle.
-    index_worker = IndexingWorker(parse_worker.database, settings)
+    # Phase 7A: SQLite-backed background gate so indexing defers new
+    # embedding batches cross-process while a foreground generation
+    # (API process) holds an interactive lease.
+    worker_metrics = RuntimeMetrics()
+    index_worker = IndexingWorker(
+        parse_worker.database,
+        settings,
+        background_gate=LeaseBackgroundGate(
+            RuntimeLeaseRepository(parse_worker.database), worker_metrics
+        ),
+        metrics=worker_metrics,
+    )
     recovered = parse_worker.recover_stale_jobs()
     if recovered:
         logger.warning("recovered %s stale job(s) at startup", len(recovered))

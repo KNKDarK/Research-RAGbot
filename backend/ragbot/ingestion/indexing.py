@@ -34,6 +34,7 @@ import json
 import logging
 import math
 import sqlite3
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -59,6 +60,8 @@ from ragbot.providers.qdrant import (
     VectorIndexProvider,
     VectorPoint,
 )
+from ragbot.runtime.leases import BackgroundGate
+from ragbot.runtime.metrics import RuntimeMetrics
 from ragbot.storage.catalog import IndexManifestRepository, SettingsRepository
 from ragbot.storage.database import Database, utc_now_iso
 from ragbot.storage.documents import DocumentRepository
@@ -304,6 +307,8 @@ class IndexingService:
         vector_index: VectorIndexProvider,
         *,
         file_store: ContentAddressedFileStore | None = None,
+        background_gate: BackgroundGate | None = None,
+        metrics: RuntimeMetrics | None = None,
     ) -> None:
         self._database = database
         self._settings = settings
@@ -313,6 +318,8 @@ class IndexingService:
         self._jobs = IngestionJobRepository(database)
         self._manifests = IndexManifestRepository(database)
         self._kv = SettingsRepository(database)
+        self._background_gate = background_gate
+        self._metrics = metrics
         self._file_store = file_store or ContentAddressedFileStore(
             settings.resolved_files_dir
         )
@@ -797,12 +804,23 @@ class IndexingService:
         batch_size = self._settings.embedding_batch_size
         for start in range(0, len(chunks), batch_size):
             heartbeat()
+            # Phase 7A cooperative backpressure: never start a new
+            # embedding batch while a foreground generation holds an
+            # interactive lease. An already-started batch always
+            # finishes (bounded provider call above the checkpoint).
+            self._wait_for_background_slot(job_id, worker_id)
             batch = chunks[start : start + batch_size]
+            embed_started = time.perf_counter()
             vectors.extend(
                 self._embed_texts(
                     [chunk.text for chunk in batch], expected_dimension=dimension
                 )
             )
+            if self._metrics is not None:
+                self._metrics.record_timing(
+                    "embedding_batch",
+                    (time.perf_counter() - embed_started) * 1000,
+                )
 
         self._advance(
             job_id, document_id, IngestionJobStatus.INDEXING, DocumentStatus.INDEXING
@@ -885,6 +903,27 @@ class IndexingService:
                 "Qdrant is unavailable; indexing deferred until it responds "
                 "(document stays awaiting_indexing)"
             )
+
+    def _wait_for_background_slot(self, job_id: str, worker_id: str) -> None:
+        """Block (polling) while foreground generation owns the runtime.
+
+        While waiting the job/document stay in ``embedding`` and the
+        job lease is heartbeated, so the job cannot be stolen. Raises
+        :class:`LeaseLostError` if the job lease is lost while waiting.
+        No-op when no gate is configured (sequential defaults).
+        """
+        gate = self._background_gate
+        if gate is None:
+            return
+        heartbeat = self._heartbeat(job_id, worker_id)
+        started = time.monotonic()
+        deferred = False
+        while gate.background_deferred():
+            deferred = True
+            heartbeat()
+            time.sleep(self._settings.background_poll_interval_seconds)
+        if deferred and self._metrics is not None:
+            self._metrics.record_deferral(time.monotonic() - started)
 
     def _heartbeat(self, job_id: str, worker_id: str) -> Callable[[], None]:
         def _beat() -> None:

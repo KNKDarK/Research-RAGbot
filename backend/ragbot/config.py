@@ -133,6 +133,19 @@ class Settings:
     multi_paper_notes_max_papers_per_call: int = 4
     multi_paper_max_deferred_rounds: int = 2
     multi_paper_deferred_per_round: int = 4
+    # Phase 7A runtime telemetry + cooperative scheduling. Telemetry
+    # is bounded in-memory diagnostics only; it never affects
+    # retrieval, indexing results, or answers. Interactive leases
+    # coordinate background embedding across processes; execution
+    # mode above remains placement-inert metadata in this phase
+    # (adaptive offloading is Phase 7B), as do the offload_* values.
+    runtime_telemetry_enabled: bool = True
+    runtime_gpu_inspection_enabled: bool = False
+    runtime_telemetry_history_size: int = 120
+    runtime_telemetry_interval_seconds: float = 5.0
+    interactive_lease_ttl_seconds: int = 30
+    interactive_lease_heartbeat_seconds: int = 10
+    background_poll_interval_seconds: float = 1.0
     ingestion_workers: int = 1
     ingestion_lease_seconds: int = 120
     ingestion_poll_interval_seconds: float = 1.0
@@ -221,6 +234,37 @@ class Settings:
                 "reranker_model_path",
                 stripped_path or None,
             )
+        if not 1 <= self.runtime_telemetry_history_size <= 1000:
+            raise ConfigurationError(
+                "runtime_telemetry_history_size must be between 1 and "
+                f"1000, got {self.runtime_telemetry_history_size}"
+            )
+        if not 0 < self.runtime_telemetry_interval_seconds <= 3600:
+            raise ConfigurationError(
+                "runtime_telemetry_interval_seconds must be in (0, 3600], "
+                f"got {self.runtime_telemetry_interval_seconds}"
+            )
+        if self.interactive_lease_ttl_seconds < 5:
+            raise ConfigurationError(
+                "interactive_lease_ttl_seconds must be >= 5, got "
+                f"{self.interactive_lease_ttl_seconds}"
+            )
+        if (
+            not 1
+            <= self.interactive_lease_heartbeat_seconds
+            < (self.interactive_lease_ttl_seconds)
+        ):
+            raise ConfigurationError(
+                "interactive_lease_heartbeat_seconds must be >= 1 and "
+                "less than interactive_lease_ttl_seconds, got "
+                f"{self.interactive_lease_heartbeat_seconds} vs ttl "
+                f"{self.interactive_lease_ttl_seconds}"
+            )
+        if not 0 < self.background_poll_interval_seconds <= 60:
+            raise ConfigurationError(
+                "background_poll_interval_seconds must be in (0, 60], "
+                f"got {self.background_poll_interval_seconds}"
+            )
         if self.multi_paper_min_papers > self.multi_paper_max_papers:
             raise ConfigurationError(
                 "multi_paper_min_papers must be <= multi_paper_max_papers, "
@@ -302,6 +346,9 @@ class Settings:
             "multi_paper_notes_max_papers_per_call",
             "multi_paper_max_deferred_rounds",
             "multi_paper_deferred_per_round",
+            "runtime_telemetry_history_size",
+            "interactive_lease_ttl_seconds",
+            "interactive_lease_heartbeat_seconds",
             "ingestion_workers",
             "ingestion_lease_seconds",
             "ingestion_max_attempts",
@@ -550,6 +597,25 @@ class Settings:
             ),
             multi_paper_deferred_per_round=get_int(
                 "RAG_MULTI_PAPER_DEFERRED_PER_ROUND", 4
+            ),
+            runtime_telemetry_enabled=get_bool("RAG_RUNTIME_TELEMETRY_ENABLED", True),
+            runtime_gpu_inspection_enabled=get_bool(
+                "RAG_RUNTIME_GPU_INSPECTION_ENABLED", False
+            ),
+            runtime_telemetry_history_size=get_int(
+                "RAG_RUNTIME_TELEMETRY_HISTORY_SIZE", 120
+            ),
+            runtime_telemetry_interval_seconds=get_float(
+                "RAG_RUNTIME_TELEMETRY_INTERVAL_SECONDS", 5.0
+            ),
+            interactive_lease_ttl_seconds=get_int(
+                "RAG_INTERACTIVE_LEASE_TTL_SECONDS", 30
+            ),
+            interactive_lease_heartbeat_seconds=get_int(
+                "RAG_INTERACTIVE_LEASE_HEARTBEAT_SECONDS", 10
+            ),
+            background_poll_interval_seconds=get_float(
+                "RAG_BACKGROUND_POLL_INTERVAL_SECONDS", 1.0
             ),
             generation_timeout_seconds=get_float(
                 "RAG_GENERATION_TIMEOUT_SECONDS", 120.0

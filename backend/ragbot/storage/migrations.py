@@ -407,6 +407,24 @@ ALTER TABLE generation_requests ADD COLUMN rounds_used INTEGER;
 ALTER TABLE generation_requests ADD COLUMN coverage_json TEXT;
 """
 
+_RUNTIME_LEASES_SCHEMA = """
+-- Phase 7A: transient cross-process interactive-activity leases.
+-- Coordination state only (not document/chat authority): foreground
+-- generation holds a short-lived lease so background embedding can
+-- cooperatively defer; expiry makes crashed owners recoverable.
+CREATE TABLE runtime_interactive_leases (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_runtime_interactive_leases_expires
+    ON runtime_interactive_leases(expires_at);
+"""
+
 
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(version=1, name="initial_schema", sql=_INITIAL_SCHEMA),
@@ -426,6 +444,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=5,
         name="multi_paper_generation_requests",
         sql=_MULTI_PAPER_GENERATION_SCHEMA,
+    ),
+    Migration(
+        version=6,
+        name="runtime_interactive_leases",
+        sql=_RUNTIME_LEASES_SCHEMA,
     ),
 )
 

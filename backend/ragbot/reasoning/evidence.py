@@ -48,6 +48,7 @@ from ragbot.retrieval.service import (
     RetrievalResult,
     RetrievalService,
 )
+from ragbot.runtime.metrics import RuntimeMetrics
 from ragbot.storage.catalog import IndexManifestRepository
 from ragbot.storage.database import Database
 from ragbot.storage.documents import DocumentRepository
@@ -321,9 +322,11 @@ class MultiPaperEvidenceService:
         database: Database,
         settings: Settings,
         retrieval: RetrievalService,
+        metrics: RuntimeMetrics | None = None,
     ) -> None:
         self._settings = settings
         self._retrieval = retrieval
+        self._metrics = metrics
         self._documents = DocumentRepository(database)
         self._manifests = IndexManifestRepository(database)
 
@@ -366,6 +369,14 @@ class MultiPaperEvidenceService:
             active_version=active_version,
         )
         allocation_ms = (time.perf_counter() - allocation_started) * 1000
+        if self._metrics is not None:
+            try:
+                self._metrics.record_timing(
+                    "evidence_collection",
+                    (time.perf_counter() - started) * 1000,
+                )
+            except Exception:  # noqa: BLE001, S110 - metrics must never break collection
+                pass
         response.timings = {
             "prevalidation_ms": round(prevalidation_ms, 3),
             "fanout_ms": round(fanout_ms, 3),

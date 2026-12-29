@@ -47,11 +47,14 @@ from ragbot.ingestion.indexing import (
 from ragbot.providers.base import EmbeddingProvider
 from ragbot.providers.ollama import OllamaClient
 from ragbot.providers.qdrant import QdrantVectorIndex, VectorIndexProvider
+from ragbot.runtime.leases import BackgroundGate, LeaseBackgroundGate
+from ragbot.runtime.metrics import RuntimeMetrics
 from ragbot.storage.database import Database
 from ragbot.storage.documents import DocumentRepository
 from ragbot.storage.files import ContentAddressedFileStore
 from ragbot.storage.jobs import IngestionJobRepository
 from ragbot.storage.records import IngestionJobRecord
+from ragbot.storage.runtime_leases import RuntimeLeaseRepository
 from ragbot.storage.states import (
     DocumentStatus,
     IngestionJobStatus,
@@ -73,6 +76,8 @@ class IndexingWorker:
         vector_index: VectorIndexProvider | None = None,
         file_store: ContentAddressedFileStore | None = None,
         worker_id: str | None = None,
+        background_gate: BackgroundGate | None = None,
+        metrics: RuntimeMetrics | None = None,
     ) -> None:
         self._database = database
         self._settings = settings
@@ -90,6 +95,8 @@ class IndexingWorker:
             self._embedder,
             self._vector_index,
             file_store=file_store,
+            background_gate=background_gate,
+            metrics=metrics,
         )
         self.worker_id = worker_id or (f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}")
 
@@ -237,4 +244,6 @@ def build_indexing_worker(settings: Settings) -> IndexingWorker:
         files_dir=settings.resolved_files_dir,
         runtime_dir=settings.resolved_runtime_dir,
     )
-    return IndexingWorker(database, settings)
+    metrics = RuntimeMetrics()
+    gate = LeaseBackgroundGate(RuntimeLeaseRepository(database), metrics)
+    return IndexingWorker(database, settings, background_gate=gate, metrics=metrics)

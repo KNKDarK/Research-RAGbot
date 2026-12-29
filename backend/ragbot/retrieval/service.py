@@ -62,6 +62,7 @@ from ragbot.retrieval.evidence import (
     EvidenceItem,
     build_evidence,
 )
+from ragbot.runtime.metrics import RuntimeMetrics
 from ragbot.storage.catalog import IndexManifestRepository
 from ragbot.storage.database import Database, fts5_available
 from ragbot.storage.documents import DocumentRepository
@@ -190,12 +191,14 @@ class RetrievalService:
         embedder: EmbeddingProvider,
         vector_index: VectorIndexProvider,
         reranker: RerankerProvider | None = None,
+        metrics: RuntimeMetrics | None = None,
     ) -> None:
         self._database = database
         self._settings = settings
         self._embedder = embedder
         self._vector_index = vector_index
         self._reranker = reranker
+        self._metrics = metrics
         self._documents = DocumentRepository(database)
         self._manifests = IndexManifestRepository(database)
 
@@ -274,7 +277,7 @@ class RetrievalService:
             or lexical_error is not None
             or rerank_error is not None
         )
-        return RetrievalResult(
+        result = RetrievalResult(
             query=query,
             document_ids=tuple(scope_ids) if scope_ids is not None else None,
             origin=origin_enum.value if origin_enum is not None else None,
@@ -301,6 +304,30 @@ class RetrievalService:
                 rerank_error=rerank_error,
             ),
         )
+        if self._metrics is not None:
+            # Phase 7A: bounded latency recording from the timings
+            # already measured above; never alters the result.
+            try:
+                self._metrics.record_timing(
+                    "retrieval_total", result.timing_ms["total"]
+                )
+                self._metrics.record_timing(
+                    "retrieval_dense", result.timing_ms["dense"]
+                )
+                self._metrics.record_timing(
+                    "retrieval_lexical", result.timing_ms["lexical"]
+                )
+                # Meter the reranker only when it actually engaged
+                # (candidates > 0) or failed over; a disabled reranker
+                # recording ~0ms samples would be noise, not signal.
+                diagnostics = result.diagnostics
+                if diagnostics.rerank_candidates > 0 or diagnostics.rerank_error:
+                    self._metrics.record_timing("reranker", result.timing_ms["rerank"])
+                    if diagnostics.rerank_error:
+                        self._metrics.record_reranker_fallback()
+            except Exception:  # noqa: BLE001, S110 - metrics must never break retrieval
+                pass
+        return result
 
     # -- reranking (Phase 5B) ------------------------------------------------------
 

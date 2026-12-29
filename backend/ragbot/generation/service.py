@@ -60,6 +60,8 @@ from ragbot.providers.base import GenerationChunk, GenerationProvider
 from ragbot.providers.ollama import OllamaError, OllamaUnavailable
 from ragbot.retrieval.evidence import EvidenceItem
 from ragbot.retrieval.service import RetrievalResult, RetrievalService
+from ragbot.runtime.leases import InteractiveLeaseHandle, InteractiveLeaseManager
+from ragbot.runtime.metrics import RuntimeMetrics
 from ragbot.storage.chats import ChatRepository
 from ragbot.storage.database import Database
 from ragbot.storage.documents import DocumentRepository
@@ -225,6 +227,8 @@ class PreparedGeneration:
     warnings: tuple[str, ...]
     degraded_retrieval: bool
     retrieval_timing_ms: Mapping[str, float]
+    # Phase 7A interactive lease (None when coordination disabled/failed).
+    lease: InteractiveLeaseHandle | None = None
 
 
 @dataclass(frozen=True)
@@ -292,6 +296,8 @@ class GenerationService:
         slots: threading.BoundedSemaphore | None = None,
         cancel_events: dict[str, threading.Event] | None = None,
         cancel_lock: threading.Lock | None = None,
+        metrics: RuntimeMetrics | None = None,
+        lease_manager: InteractiveLeaseManager | None = None,
     ) -> None:
         # Phase 6B sharing: the multi-paper service must draw from
         # the same generation slots and cancellation registry as
@@ -313,12 +319,17 @@ class GenerationService:
         )
         self._cancel_events = cancel_events if cancel_events is not None else {}
         self._cancel_lock = cancel_lock if cancel_lock is not None else threading.Lock()
+        self._metrics = metrics
+        self._lease_manager = lease_manager
 
     # -- lifecycle ---------------------------------------------------------------
 
     def reconcile_interrupted(self) -> int:
         """Startup reconciliation: running rows belong to a dead process."""
         reconciled = self._requests.reconcile_running()
+        if self._metrics is not None:
+            for _ in reconciled:
+                self._metrics.record_outcome("interrupted")
         if reconciled:
             logger.warning(
                 "reconciled %d interrupted generation request(s) at startup",
@@ -374,6 +385,17 @@ class GenerationService:
             raise GenerationBusy(
                 "generation is busy (concurrency limit reached); retry shortly"
             )
+        # Phase 7A: interactive lease after slot acquisition, before
+        # expensive model work (retrieval). Coordination-only: on
+        # failure we proceed without a lease (metric recorded).
+        lease = (
+            self._lease_manager.acquire(
+                f"{chat_id}:{client_request_id}",
+                owner=f"api:{client_request_id}",
+            )
+            if self._lease_manager is not None
+            else None
+        )
         try:
             result = self._retrieval.search(
                 query,
@@ -382,6 +404,8 @@ class GenerationService:
                 limit=limit,
             )
         except BaseException:
+            if lease is not None:
+                lease.release()
             self._slots.release()
             raise
 
@@ -408,6 +432,8 @@ class GenerationService:
         except sqlite3.IntegrityError:
             # Concurrent duplicate submission lost the race to the
             # UNIQUE(chat_id, client_request_id) constraint.
+            if lease is not None:
+                lease.release()
             self._slots.release()
             raced = self._requests.get_by_client_request_id(chat_id, client_request_id)
             if raced is None:  # pragma: no cover - defensive
@@ -419,6 +445,11 @@ class GenerationService:
                 origin=origin_enum,
                 limit=limit,
             )
+        except BaseException:
+            if lease is not None:
+                lease.release()
+            self._slots.release()
+            raise
         with self._cancel_lock:
             self._cancel_events[request_id] = threading.Event()
 
@@ -431,6 +462,7 @@ class GenerationService:
             warnings=warnings,
             degraded_retrieval=result.diagnostics.degraded,
             retrieval_timing_ms=dict(result.timing_ms),
+            lease=lease,
         )
 
     def _existing_outcome(
@@ -654,6 +686,8 @@ class GenerationService:
                     assistant_message_id=assistant.id,
                     warnings=prepared.warnings,
                 )
+                if self._metrics is not None:
+                    self._metrics.record_outcome("completed")
                 yield StreamDone(
                     request_id=request.id,
                     user_message_id=request.user_message_id,
@@ -672,6 +706,7 @@ class GenerationService:
             parts: list[str] = []
             info: dict[str, Any] = {}
             saw_done = False
+            first_token_at: float | None = None
             outcome = GenerationRequestStatus.COMPLETED
             error_message: str | None = None
             error_code: str | None = None
@@ -679,9 +714,13 @@ class GenerationService:
             try:
                 provider_stream = self._generator.generate_stream(prepared.prompt)
                 for chunk in provider_stream:
+                    if prepared.lease is not None:
+                        prepared.lease.maybe_heartbeat()
                     if self._cancel_requested(request.id):
                         raise _CancelledSignal
                     if chunk.text:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
                         parts.append(chunk.text)
                         yield StreamToken(chunk.text)
                     if chunk.done:
@@ -715,6 +754,21 @@ class GenerationService:
                 retryable = isinstance(status, int) and status >= 500
                 error_message = _bounded_message(exc)
 
+            if self._metrics is not None:
+                eval_count = info.get("eval_count")
+                self._metrics.record_timing(
+                    "generation_total",
+                    (time.perf_counter() - generation_started) * 1000,
+                    fragments=len(parts),
+                    provider_eval_count=(
+                        eval_count if isinstance(eval_count, int) else None
+                    ),
+                )
+                if first_token_at is not None:
+                    self._metrics.record_timing(
+                        "generation_ttft",
+                        (first_token_at - generation_started) * 1000,
+                    )
             text = "".join(parts)
             if outcome is GenerationRequestStatus.COMPLETED and not text.strip():
                 outcome = GenerationRequestStatus.FAILED
@@ -763,6 +817,8 @@ class GenerationService:
                     request_id=request.id,
                 )
         finally:
+            if prepared.lease is not None:
+                prepared.lease.release()
             if provider_stream is not None:
                 close = getattr(provider_stream, "close", None)
                 if callable(close):
@@ -798,6 +854,8 @@ class GenerationService:
         resolution: CitationResolution | None,
     ) -> tuple[str | None, CitationResolution | None]:
         """Persist assistant message + citations + terminal request state."""
+        if self._metrics is not None:
+            self._metrics.record_outcome(status.value)
         request = prepared.request
         warnings = prepared.warnings
         if resolution is not None:

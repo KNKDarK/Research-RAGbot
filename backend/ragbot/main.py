@@ -34,6 +34,7 @@ from ragbot.api.documents import router as documents_router
 from ragbot.api.health import router as health_router
 from ragbot.api.indexing import router as indexing_router
 from ragbot.api.reasoning import router as reasoning_router
+from ragbot.api.runtime import router as runtime_router
 from ragbot.api.search import SearchApiError
 from ragbot.api.search import router as search_router
 from ragbot.config import Settings
@@ -47,6 +48,13 @@ from ragbot.reasoning.evidence import (
     MultiPaperEvidenceService,
 )
 from ragbot.retrieval.service import RetrievalService
+from ragbot.runtime.coordinator import RuntimeCoordinator
+from ragbot.runtime.metrics import RuntimeMetrics
+from ragbot.runtime.telemetry import (
+    NvidiaSmiGpuCollector,
+    SystemTelemetryCollector,
+    TelemetryService,
+)
 from ragbot.storage.database import Database
 
 __all__ = ["app", "configure_logging", "create_app"]
@@ -97,6 +105,34 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime_dir=settings.resolved_runtime_dir,
     )
     app.state.database = database
+    # Phase 7A: runtime telemetry/metrics/coordination. Telemetry is
+    # CPU-first and failure-tolerant; GPU inspection is opt-in (fixed
+    # argv, bounded timeout) and never gates startup or readiness.
+    metrics = RuntimeMetrics()
+    telemetry = TelemetryService(
+        SystemTelemetryCollector(),
+        gpu_collector=(
+            NvidiaSmiGpuCollector() if settings.runtime_gpu_inspection_enabled else None
+        ),
+        enabled=settings.runtime_telemetry_enabled,
+        history_size=settings.runtime_telemetry_history_size,
+        min_interval_seconds=settings.runtime_telemetry_interval_seconds,
+    )
+    generation_slots = threading.BoundedSemaphore(settings.generation_slots)
+    cancel_events: dict[str, threading.Event] = {}
+    cancel_lock = threading.Lock()
+    coordinator = RuntimeCoordinator(
+        settings,
+        database,
+        metrics=metrics,
+        telemetry=telemetry,
+        ollama_client=OllamaClient(settings, timeout=5.0),
+        slots=generation_slots,
+        cancel_events=cancel_events,
+        cancel_lock=cancel_lock,
+    )
+    app.state.runtime_coordinator = coordinator
+    app.state.runtime_metrics = metrics
     reranker = (
         LocalCrossEncoderReranker(
             settings.reranker_model,
@@ -113,17 +149,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         OllamaClient(settings, timeout=settings.embedding_timeout_seconds),
         QdrantVectorIndex(settings, timeout=settings.qdrant_timeout_seconds),
         reranker=reranker,
+        metrics=metrics,
     )
     app.state.retrieval_service = retrieval_service
     app.state.multi_paper_evidence_service = MultiPaperEvidenceService(
-        database, settings, retrieval_service
+        database, settings, retrieval_service, metrics=metrics
     )
     # Phase 6B: single-paper and multi-paper generation share one
     # slot semaphore and cancellation registry so the configured
     # concurrency bound and the cancel endpoint apply across modes.
-    generation_slots = threading.BoundedSemaphore(settings.generation_slots)
-    cancel_events: dict[str, threading.Event] = {}
-    cancel_lock = threading.Lock()
+    # Phase 7A: both also share the coordinator's interactive-lease
+    # manager and metrics sink.
     generation_client = OllamaClient(
         settings, timeout=settings.generation_timeout_seconds
     )
@@ -135,6 +171,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         slots=generation_slots,
         cancel_events=cancel_events,
         cancel_lock=cancel_lock,
+        metrics=metrics,
+        lease_manager=coordinator.lease_manager,
     )
     app.state.multi_paper_generation_service = MultiPaperGenerationService(
         database,
@@ -145,6 +183,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         slots=generation_slots,
         cancel_events=cancel_events,
         cancel_lock=cancel_lock,
+        metrics=metrics,
+        lease_manager=coordinator.lease_manager,
     )
     # A previous process may have died mid-generation: its running
     # requests are interrupted (never completed) before serving.
@@ -169,6 +209,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.retrieval_service = None
         app.state.multi_paper_evidence_service = None
         app.state.multi_paper_generation_service = None
+        app.state.runtime_coordinator = None
+        app.state.runtime_metrics = None
         app.state.database = None
         database.close()
         logger.info("backend stopped")
@@ -190,6 +232,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.multi_paper_evidence_service = None
     app.state.multi_paper_generation_service = None
     app.state.generation_service = None
+    app.state.runtime_coordinator = None
+    app.state.runtime_metrics = None
     app.state.ready = False
 
     @app.middleware("http")
@@ -278,6 +322,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(search_router)
     app.include_router(chats_router)
     app.include_router(reasoning_router)
+    app.include_router(runtime_router)
     return app
 
 

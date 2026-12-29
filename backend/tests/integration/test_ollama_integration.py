@@ -43,3 +43,29 @@ def test_embed_smoke_when_embed_model_already_present() -> None:
     assert len(vectors) == 1
     assert len(vectors[0]) > 0
     assert all(math.isfinite(value) for value in vectors[0])
+
+
+def test_ps_inspection_when_server_reachable() -> None:
+    """Phase 7A read-only /api/ps inspection against a live server.
+
+    Skips when Ollama is unreachable. Older servers without the
+    endpoint surface OllamaError(status=404), which is also handled
+    explicitly here. This test never loads/unloads/pulls a model;
+    presence/absence in the running list proves nothing about the
+    configured models' health.
+    """
+    from ragbot.providers.ollama import OllamaError, RunningModel
+
+    client = OllamaClient(Settings.from_env(), timeout=5.0)
+    if not client.is_available():
+        pytest.skip("local Ollama server is not reachable")
+    try:
+        running = client.list_running_models()
+    except OllamaError as exc:
+        assert exc.status == 404, "unexpected /api/ps failure against live server"
+        pytest.skip("server does not expose /api/ps (older Ollama)")
+    assert isinstance(running, list)
+    assert all(isinstance(model, RunningModel) for model in running)
+    for model in running:
+        assert model.model is None or isinstance(model.model, str)
+        assert model.size_bytes is None or model.size_bytes >= 0

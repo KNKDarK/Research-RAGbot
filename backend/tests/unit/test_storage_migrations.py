@@ -35,8 +35,8 @@ def database(tmp_path: Path) -> Database:
 
 
 def test_migrate_empty_database_creates_schema(database: Database) -> None:
-    assert database.initialize() == 5
-    assert database.schema_version() == 5
+    assert database.initialize() == 6
+    assert database.schema_version() == 6
     with database.connection() as conn:
         tables = {
             row[0]
@@ -53,6 +53,7 @@ def test_migrate_empty_database_creates_schema(database: Database) -> None:
         (3, "chunks_fts5_lexical_index"),
         (4, "generation_requests_and_message_status"),
         (5, "multi_paper_generation_requests"),
+        (6, "runtime_interactive_leases"),
     ]
 
 
@@ -66,10 +67,10 @@ def test_repeated_migration_is_idempotent_and_preserves_data(
             "content_hash, origin) VALUES (?, ?, ?, ?, ?)",
             ("doc-1", "col-1", "paper.pdf", "ab" * 32, "uploaded"),
         )
-    assert database.initialize() == 5  # second run: no-op
+    assert database.initialize() == 6  # second run: no-op
     with database.connection() as conn:
-        assert apply_migrations(conn) == 5  # ...and again at the SQL layer
-        assert current_schema_version(conn) == 5
+        assert apply_migrations(conn) == 6  # ...and again at the SQL layer
+        assert current_schema_version(conn) == 6
         count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
     assert count == 1
 
@@ -87,7 +88,7 @@ def test_connections_enforce_foreign_keys_wal_and_busy_timeout(
 def test_memory_database_persists_across_connections() -> None:
     database = Database(":memory:")
     try:
-        assert database.initialize() == 5
+        assert database.initialize() == 6
         with database.connection() as conn, database.transaction(conn):
             conn.execute(
                 "INSERT INTO settings (key, value_json) VALUES (?, ?)",
@@ -123,7 +124,7 @@ def test_failed_migration_rolls_back(database: Database, tmp_path: Path) -> None
         apply_migrations(conn)
         with pytest.raises(Exception, match="migration 99"):
             apply_migrations(conn, (*MIGRATIONS, bad))
-        assert current_schema_version(conn) == 5
+        assert current_schema_version(conn) == 6
         tables = {
             row[0]
             for row in conn.execute(
@@ -188,7 +189,7 @@ def test_v1_to_v2_migration_preserves_rows_and_relationships(
             "VALUES ('m1', 'ch1', 'E1')"
         )
     with database.connection() as conn:
-        assert apply_migrations(conn) == 5
+        assert apply_migrations(conn) == 6
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("SELECT status FROM documents").fetchone()[0] == "chunking"
         assert (

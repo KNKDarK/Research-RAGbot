@@ -29,6 +29,13 @@ Honesty rules:
 * malformed/truncated notes → ``failed``, no fabricated answer;
 * deferred evidence is processed in bounded rounds or explicitly
   warned about — never silently ignored, never claimed covered;
+* known limitation (Phase 7A documentation, pre-release hardening):
+  deferred chunks processed into notes may sit outside the final
+  bundle citation map; factual claims derived solely from such
+  deferred-only notes must not be presented as evidence-backed
+  cited claims. Citation validation still only links bundle
+  labels, but a focused pre-release fix should gate deferred-note
+  influence on synthesis claims;
 * note-extraction output is never streamed as answer tokens and
   never persisted as an assistant message.
 """
@@ -92,6 +99,8 @@ from ragbot.reasoning.evidence import (
 )
 from ragbot.retrieval.evidence import EvidenceItem
 from ragbot.retrieval.service import RetrievalService
+from ragbot.runtime.leases import InteractiveLeaseHandle, InteractiveLeaseManager
+from ragbot.runtime.metrics import RuntimeMetrics
 from ragbot.storage.database import Database
 from ragbot.storage.records import GenerationRequestRecord
 from ragbot.storage.states import GenerationRequestStatus
@@ -132,6 +141,8 @@ class PreparedMultiPaper:
     paper_rows: Mapping[str, PaperEvidence]
     warnings: tuple[str, ...]
     collection_error: EvidenceCollectionError | None = None
+    # Phase 7A interactive lease (None when coordination off/failed).
+    lease: InteractiveLeaseHandle | None = None
 
 
 def _matrix_hash(bundle: CollectionResponse) -> str:
@@ -252,6 +263,8 @@ class MultiPaperGenerationService(GenerationService):
         slots: threading.BoundedSemaphore | None = None,
         cancel_events: dict[str, threading.Event] | None = None,
         cancel_lock: threading.Lock | None = None,
+        metrics: RuntimeMetrics | None = None,
+        lease_manager: InteractiveLeaseManager | None = None,
     ) -> None:
         super().__init__(
             database,
@@ -261,6 +274,8 @@ class MultiPaperGenerationService(GenerationService):
             slots=slots,
             cancel_events=cancel_events,
             cancel_lock=cancel_lock,
+            metrics=metrics,
+            lease_manager=lease_manager,
         )
         self._evidence_service = evidence_service
 
@@ -317,6 +332,15 @@ class MultiPaperGenerationService(GenerationService):
             raise GenerationBusy(
                 "generation is busy (concurrency limit reached); retry shortly"
             )
+        # Phase 7A: interactive lease before 6A collection (model work).
+        lease = (
+            self._lease_manager.acquire(
+                f"{chat_id}:{client_request_id}",
+                owner=f"api:{client_request_id}",
+            )
+            if self._lease_manager is not None
+            else None
+        )
         try:
             bundle = self._evidence_service.collect(
                 EvidenceRequest(
@@ -336,8 +360,11 @@ class MultiPaperGenerationService(GenerationService):
                 client_request_id=client_request_id,
                 model=model,
                 exc=exc,
+                lease=lease,
             )
         except BaseException:
+            if lease is not None:
+                lease.release()
             self._slots.release()
             raise
 
@@ -350,8 +377,11 @@ class MultiPaperGenerationService(GenerationService):
                 client_request_id=client_request_id,
                 model=model,
                 bundle=bundle,
+                lease=lease,
             )
         except sqlite3.IntegrityError:
+            if lease is not None:
+                lease.release()
             self._slots.release()
             raced = self._requests.get_by_client_request_id(chat_id, client_request_id)
             if raced is None:  # pragma: no cover - defensive
@@ -360,6 +390,8 @@ class MultiPaperGenerationService(GenerationService):
                 raced, query=query, ids=tuple(ids), facets=tuple(facets)
             )
         except BaseException:
+            if lease is not None:
+                lease.release()
             self._slots.release()
             raise
 
@@ -373,6 +405,7 @@ class MultiPaperGenerationService(GenerationService):
         client_request_id: str,
         model: str,
         bundle: CollectionResponse,
+        lease: InteractiveLeaseHandle | None = None,
     ) -> PreparedMultiPaper:
         paper_rows = {row.document_id: row for row in bundle.papers}
         items = tuple(
@@ -415,6 +448,7 @@ class MultiPaperGenerationService(GenerationService):
             label_map=label_map,
             paper_rows=paper_rows,
             warnings=warnings,
+            lease=lease,
         )
 
     def _mp_existing_outcome(
@@ -453,6 +487,7 @@ class MultiPaperGenerationService(GenerationService):
         client_request_id: str,
         model: str,
         exc: EvidenceCollectionError,
+        lease: InteractiveLeaseHandle | None = None,
     ) -> PreparedMultiPaper:
         """Persist failed (matrix incomplete) and hand back an error stream."""
         user_message = self._chats.add_message(
@@ -478,6 +513,8 @@ class MultiPaperGenerationService(GenerationService):
                 matrix_hash=None,
             )
         except BaseException:
+            if lease is not None:
+                lease.release()
             self._slots.release()
             raise
         with self._cancel_lock:
@@ -499,6 +536,7 @@ class MultiPaperGenerationService(GenerationService):
             paper_rows={},
             warnings=(),
             collection_error=exc,
+            lease=lease,
         )
 
     # -- streaming --------------------------------------------------------------------
@@ -679,7 +717,9 @@ class MultiPaperGenerationService(GenerationService):
                         papers=spec,
                         settings=self._settings,
                     )
-                    text, _info = self._drain_notes(prompt, request.id)
+                    text, _info = self._drain_notes(
+                        prompt, request.id, lease=prepared.lease
+                    )
                     parsed = parse_notes(text, allowed, evidence_kind="label")
                     notes.update(parsed)
             except _CancelledSignal:
@@ -835,14 +875,19 @@ class MultiPaperGenerationService(GenerationService):
             retryable = False
             provider_info: dict[str, Any] = {}
             synth_started = time.perf_counter()
+            first_token_at: float | None = None
             provider_stream: Iterator[Any] | None = None
             try:
                 provider_stream = self._generator.generate_stream(built.prompt)
                 saw_done = False
                 for chunk in provider_stream:
+                    if prepared.lease is not None:
+                        prepared.lease.maybe_heartbeat()
                     if self._cancel_requested(request.id):
                         raise _CancelledSignal
                     if chunk.text:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
                         synthesis_parts.append(chunk.text)
                         yield StreamToken(chunk.text)
                     if chunk.done:
@@ -881,6 +926,21 @@ class MultiPaperGenerationService(GenerationService):
                     close = getattr(provider_stream, "close", None)
                     if callable(close):
                         close()
+            if self._metrics is not None:
+                eval_count = provider_info.get("eval_count")
+                self._metrics.record_timing(
+                    "generation_total",
+                    (time.perf_counter() - synth_started) * 1000,
+                    fragments=len(synthesis_parts),
+                    provider_eval_count=(
+                        eval_count if isinstance(eval_count, int) else None
+                    ),
+                )
+                if first_token_at is not None:
+                    self._metrics.record_timing(
+                        "generation_ttft",
+                        (first_token_at - synth_started) * 1000,
+                    )
             timings["synthesis"] = round(
                 (time.perf_counter() - synth_started) * 1000, 3
             )
@@ -944,6 +1004,8 @@ class MultiPaperGenerationService(GenerationService):
                     request_id=request.id,
                 )
         finally:
+            if prepared.lease is not None:
+                prepared.lease.release()
             self._unregister(request.id)
             self._slots.release()
 
@@ -1021,7 +1083,9 @@ class MultiPaperGenerationService(GenerationService):
                     settings=settings,
                 )
                 try:
-                    text, _info = self._drain_notes(prompt, prepared.request.id)
+                    text, _info = self._drain_notes(
+                        prompt, prepared.request.id, lease=prepared.lease
+                    )
                     parsed = parse_notes(text, allowed, evidence_kind="chunk")
                 except _CancelledSignal:
                     return -1, missing
@@ -1059,12 +1123,18 @@ class MultiPaperGenerationService(GenerationService):
 
     # -- provider helpers -------------------------------------------------------------
 
-    def _drain_notes(self, prompt: str, request_id: str) -> tuple[str, dict[str, Any]]:
+    def _drain_notes(
+        self,
+        prompt: str,
+        request_id: str,
+        lease: InteractiveLeaseHandle | None = None,
+    ) -> tuple[str, dict[str, Any]]:
         """Drain a non-user-facing generation stream (notes stage).
 
         Raises _CancelledSignal on cooperative cancellation,
         _StageFailure for provider/truncation failures.
         """
+        started = time.perf_counter()
         parts: list[str] = []
         info: dict[str, Any] = {}
         saw_done = False
@@ -1072,6 +1142,8 @@ class MultiPaperGenerationService(GenerationService):
         try:
             stream = self._generator.generate_stream(prompt)
             for chunk in stream:
+                if lease is not None:
+                    lease.maybe_heartbeat()
                 if self._cancel_requested(request_id):
                     raise _CancelledSignal
                 if chunk.text:
@@ -1103,6 +1175,15 @@ class MultiPaperGenerationService(GenerationService):
                 close = getattr(stream, "close", None)
                 if callable(close):
                     close()
+            if self._metrics is not None:
+                eval_count = info.get("eval_count")
+                self._metrics.record_timing(
+                    "notes_extraction",
+                    (time.perf_counter() - started) * 1000,
+                    provider_eval_count=(
+                        eval_count if isinstance(eval_count, int) else None
+                    ),
+                )
         if info.get("done_reason") == "length":
             raise _StageFailure(
                 "notes_truncated",
@@ -1126,6 +1207,8 @@ class MultiPaperGenerationService(GenerationService):
         rounds_used: int,
         coverage: dict[str, Any] | None,
     ) -> str | None:
+        if self._metrics is not None:
+            self._metrics.record_outcome(status.value)
         request = prepared.request
         assistant_id: str | None = None
         if text.strip():

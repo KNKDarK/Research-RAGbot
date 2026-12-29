@@ -363,6 +363,29 @@ def _loads_optional_list(raw: str | None) -> tuple[str, ...] | None:
 
 
 @dataclass(frozen=True)
+class RuntimeLeaseRecord:
+    """One transient interactive-activity lease row (Phase 7A)."""
+
+    id: str
+    request_id: str
+    owner: str
+    acquired_at: str
+    heartbeat_at: str
+    expires_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> RuntimeLeaseRecord:
+        return cls(
+            id=row["id"],
+            request_id=row["request_id"],
+            owner=row["owner"],
+            acquired_at=row["acquired_at"],
+            heartbeat_at=row["heartbeat_at"],
+            expires_at=row["expires_at"],
+        )
+
+
+@dataclass(frozen=True)
 class GenerationRequestRecord:
     """One durable generation request (Phase 4B idempotency/recovery)."""
 

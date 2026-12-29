@@ -37,6 +37,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from ragbot.config import Settings
@@ -86,6 +87,12 @@ StreamTransport = Callable[
 ]
 
 T = TypeVar("T")
+
+
+def _optional_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    return value if isinstance(value, int) else None
 
 
 class OllamaError(RuntimeError):
@@ -218,6 +225,32 @@ def invoke_with_retry(
     raise last_exception
 
 
+@dataclass(frozen=True)
+class RunningModel:
+    """One ``/api/ps`` entry — verified fields only, absent stays None.
+
+    ``size``/``size_vram``/``expires_at`` are whatever the server
+    returned; a missing field is reported unknown, never derived.
+    Presence here proves nothing about which model a request is
+    using or about any CPU/GPU layer split.
+    """
+
+    name: str | None
+    model: str | None
+    size_bytes: int | None
+    size_vram_bytes: int | None
+    expires_at: str | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "model": self.model,
+            "size_bytes": self.size_bytes,
+            "size_vram_bytes": self.size_vram_bytes,
+            "expires_at": self.expires_at,
+        }
+
+
 class OllamaClient:
     """Thin, typed client for a local Ollama HTTP server.
 
@@ -293,6 +326,44 @@ class OllamaClient:
                 )
             names.append(name)
         return names
+
+    def list_running_models(self) -> list[RunningModel]:
+        """Read-only ``GET /api/ps`` inspection (Phase 7A).
+
+        Never loads, unloads, pulls, or reloads anything. Older
+        servers without the endpoint surface as ``OllamaError``
+        with ``status=404``; malformed bodies raise ``OllamaError``.
+        Individual absent fields map to ``None`` (unknown) — no
+        layer split or placement is derived from this response.
+        """
+        body = self._request("GET", "/api/ps")
+        models = body.get("models")
+        if not isinstance(models, list):
+            raise OllamaError("Ollama /api/ps response has no models list")
+        running: list[RunningModel] = []
+        for entry in models:
+            if not isinstance(entry, Mapping):
+                raise OllamaError(
+                    "Ollama /api/ps response contains a malformed model entry"
+                )
+            name = entry.get("name")
+            model = entry.get("model")
+            if not isinstance(name, str) and not isinstance(model, str):
+                raise OllamaError("Ollama /api/ps entry has neither name nor model")
+            running.append(
+                RunningModel(
+                    name=name if isinstance(name, str) else None,
+                    model=model if isinstance(model, str) else None,
+                    size_bytes=_optional_int(entry.get("size")),
+                    size_vram_bytes=_optional_int(entry.get("size_vram")),
+                    expires_at=(
+                        entry.get("expires_at")
+                        if isinstance(entry.get("expires_at"), str)
+                        else None
+                    ),
+                )
+            )
+        return running
 
     def is_model_available(self, model: str) -> bool:
         """Exact tag match only — ``qwen:x`` does not match ``qwen:x:2b``."""

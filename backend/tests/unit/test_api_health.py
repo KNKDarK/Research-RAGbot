@@ -67,7 +67,7 @@ def test_readiness_after_lifespan_reports_sqlite_only(
         assert body["status"] == "ready"
         sqlite_dep = body["dependencies"]["sqlite"]
         assert sqlite_dep["status"] == "ready"
-        assert sqlite_dep["schema_version"] == 5
+        assert sqlite_dep["schema_version"] == 6
         assert sqlite_dep["database_name"] == "ragbot.sqlite3"
         # Probed, unreachable here: reported honestly as unavailable,
         # never as ready from configuration alone. Overall readiness

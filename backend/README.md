@@ -829,3 +829,112 @@ uv run mypy ragbot
 
 Equivalent without uv: replace `uv run` with the venv's interpreter,
 e.g. `.venv/bin/python -m pytest -q` from the repository root venv.
+
+## Runtime telemetry, inspection & cooperative scheduling (Phase 7A)
+
+Phase 7A adds the measurement and scheduling foundation for later
+adaptive offloading (Phase 7B). It is **CPU-first**: the backend and
+all workflows run with no GPU, no GPU tools, and no optional
+packages. It changes no model placement or loading, selects no GPU
+layer counts, and claims no acceleration — `RAG_EXECUTION_MODE` and
+the `RAG_OFFLOAD_*` settings remain inert metadata, and diagnostics
+report `offload.status = "not_implemented"`, `control =
+"unmanaged"`.
+
+### Telemetry (`ragbot/runtime/telemetry.py`)
+
+On-demand, throttled snapshots (default every 5 s, bounded in-memory
+history of 120; no telemetry SQLite table): monotonic + wall
+timestamps, logical CPU count, CPU utilization, load average,
+total/available memory, process RSS — plus an optional GPU block.
+**Unknown is not zero**: CPU% is `null` until a second sample
+exists, and any field the platform cannot supply is `null`, never a
+fabricated 0. Telemetry failure degrades to the last good snapshot
+(or `null`) with a `collection_failures` counter; it can never fail
+startup or a core path.
+
+GPU inspection is **opt-in** (`RAG_RUNTIME_GPU_INSPECTION_ENABLED`)
+and runs `nvidia-smi` with a fixed argv, no shell, and a 2 s bound.
+Missing tool → `unknown`; failure/timeout/malformed output →
+`unavailable`; empty success → `not_detected`; otherwise
+`available` with only the tool-reported name/VRAM. Detection alone
+implies nothing about speed, layers, or placement.
+
+### Ollama running-model inspection
+
+`GET /api/ps` is read through the existing bounded transport and
+cached by the coordinator (`ok | unavailable | unsupported (404) |
+not_configured`). Only returned fields are exposed (model id, size,
+`size_vram`, expiry); absent fields are unknown. The inspection is
+strictly read-only — nothing is loaded, unloaded, pulled, or
+reloaded — and presence in the list does not prove the configured
+model is healthy. No layer split or partial-offload claim is
+derived from `size_vram`.
+
+### Metrics
+
+Process-local, bounded, content-free aggregates (numbers/enums
+only — query/prompt/answer text cannot enter by construction):
+retrieval (total/dense/lexical), reranker latency + fallback count,
+evidence collection, notes extraction (separate from synthesis),
+generation TTFT/total/fragment estimates (provider `eval_count`
+only when actually supplied), embedding-batch latency,
+completed/cancelled/failed/interrupted outcomes, and background
+deferral episodes/seconds. No metrics database or external service.
+
+### Interactive lease & worker backpressure
+
+Foreground generation acquires a durable SQLite lease (schema v6,
+`runtime_interactive_leases`) after validation/slot acquisition and
+before expensive model work, heartbeats it inline while streaming
+(no thread per token), and releases it on every terminal path —
+completed, cancelled, failed, interrupted, disconnect, and
+prepare-time failure. Leases expire after the TTL (default 30 s,
+heartbeat 10 s), so a crashed API process cannot pause background
+work forever; expiry/reaping is transactional across connections
+and processes. The 4B generation-request idempotency remains the
+only request state machine — leases are transient coordination
+only. If lease acquisition fails, generation proceeds lease-less
+with a `coordination_failures` metric (degraded, never
+half-created); if lease state is unreadable, the gate conservatively
+defers.
+
+The indexing worker checks the gate **before each new embedding
+batch**: while a lease is active it waits (polling, heartbeating
+its job lease so the job cannot be stolen; durable state stays
+`embedding`), an already-started batch always finishes, and work
+auto-resumes on release/expiry. Parsing/chunking are untouched, and
+only generation triggers backpressure. Deferral episodes/seconds
+are metered.
+
+### Diagnostics endpoint
+
+```bash
+curl localhost:8000/api/v1/runtime
+```
+
+Returns bounded `execution_mode` metadata, `coordination_status`,
+`background_deferred`, active generation/lease counts,
+`generation_slots`, the metrics aggregates, the latest telemetry
+snapshot (`null` fields = unknown/unavailable), Ollama inspection
+state when available, and the offload block above. No paths,
+environment values, secrets, or content; no model loads; not a
+prerequisite for liveness/readiness. Adaptive transitions are not
+implemented in 7A — Phase 7B will add calibrated profiles and
+request-boundary transitions only.
+
+### Known 6B limitation (documented, pre-release fix required)
+
+Deferred-evidence chunks processed into notes may sit outside the
+final bundle citation map; claims derived solely from such
+deferred-only notes must not be presented as evidence-backed cited
+claims. 7A documents this (see `specs/phase-7a-*/spec.md` §10) and
+does not redesign synthesis.
+
+Verification status: unit tests cover telemetry/GPU failure modes,
+lease semantics across two connections, generation lease lifecycles
+on all terminal paths, gate defer/resume, and the runtime endpoint
+with fake providers only. The two-process smoke is opt-in
+(`RAGBOT_TWO_PROCESS_SMOKE=1`) and passed when run; the guarded
+live `/api/ps` integration test self-skips without a reachable
+Ollama. **Live GPU/Ollama inspection behavior remains unverified.**
