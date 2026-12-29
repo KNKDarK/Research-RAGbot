@@ -199,6 +199,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     coordinator_ref["coordinator"] = coordinator
     app.state.embedded_supervisor = supervisor
+    # Cached strict-validation result: health fallbacks consult this
+    # instead of re-reading (or hash-free probing) bundle artifacts.
+    app.state.embedded_bundle_validation = bundle_validation
     app.state.embedding_provider = embedding_provider
     app.state.runtime_coordinator = coordinator
     app.state.runtime_metrics = metrics
@@ -293,6 +296,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         supervisor.stop()
         embedding_provider.close()
         app.state.embedded_supervisor = None
+        app.state.embedded_bundle_validation = None
         app.state.embedding_provider = None
         app.state.ready = False
         app.state.generation_service = None
@@ -325,6 +329,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.runtime_coordinator = None
     app.state.runtime_metrics = None
     app.state.embedded_supervisor = None
+    app.state.embedded_bundle_validation = None
     app.state.embedding_provider = None
     app.state.ready = False
 

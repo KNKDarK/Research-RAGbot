@@ -145,20 +145,47 @@ def test_startup_shutdown_twice_against_same_database(tmp_path: Path) -> None:
             assert client.get("/api/v1/health/ready").status_code == 200
 
 
-def _generation_status(tmp_path: Path, supervisor: object = None) -> str:
-    import ragbot.api.health as health_module
-
-    settings = _settings(tmp_path)
-    request = SimpleNamespace(
+def _capability_request(
+    tmp_path: Path,
+    *,
+    supervisor: object = None,
+    validation: object = None,
+    provider: object = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
         app=SimpleNamespace(
             state=SimpleNamespace(
-                settings=settings,
+                settings=_settings(tmp_path),
                 embedded_supervisor=supervisor,
-                embedding_provider=None,
+                embedded_bundle_validation=validation,
+                embedding_provider=provider,
             )
         )
     )
-    return health_module._generation_capability(request).status  # type: ignore[arg-type]
+
+
+def _generation_dep(
+    tmp_path: Path, supervisor: object = None, validation: object = None
+) -> object:
+    import ragbot.api.health as health_module
+
+    request = _capability_request(
+        tmp_path, supervisor=supervisor, validation=validation
+    )
+    return health_module._generation_capability(request)  # type: ignore[arg-type]
+
+
+def _generation_status(
+    tmp_path: Path, supervisor: object = None, validation: object = None
+) -> str:
+    return _generation_dep(tmp_path, supervisor, validation).status  # type: ignore[attr-defined]
+
+
+def _embedding_dep(tmp_path: Path, validation: object = None) -> object:
+    import ragbot.api.health as health_module
+
+    request = _capability_request(tmp_path, validation=validation)
+    return health_module._embedding_capability(request)  # type: ignore[arg-type]
 
 
 class _StubSupervisor:
@@ -171,10 +198,54 @@ class _StubSupervisor:
         self.state = SimpleNamespace(value=state)
 
 
-def test_generation_capability_blocked_without_bundle(tmp_path: Path) -> None:
-    # No bundle in the temp app-data dir: blocked, never probed
-    # against an external model service.
-    assert _generation_status(tmp_path) == "blocked"
+def test_generation_capability_no_supervisor_never_ready_from_presence(
+    tmp_path: Path,
+) -> None:
+    # Acceptance: an existing bundle directory (even populated) with
+    # no supervisor and no cached validation must NEVER report ready
+    # — disk presence is not validation. No per-request re-checks.
+    bundle_dir = tmp_path / "appdata" / "runtime-bundle"
+    bundle_dir.mkdir(parents=True)
+    (bundle_dir / "model.gguf").write_bytes(b"GGUF" + b"fake" * 8)
+    (bundle_dir / "bundle-manifest.json").write_text("{}", encoding="utf-8")
+    dep = _generation_dep(tmp_path)
+    assert dep.status == "unavailable"  # type: ignore[attr-defined]
+    assert "not initialized or validated" in (dep.detail or "")  # type: ignore[attr-defined]
+    emb = _embedding_dep(tmp_path)
+    assert emb.status == "unavailable"  # type: ignore[attr-defined]
+
+
+def test_generation_capability_blocked_cache_never_ready(tmp_path: Path) -> None:
+    # Corrupt/hash-mismatched artifacts as recorded by startup strict
+    # validation: the fallback reports blocked with the blocker code,
+    # never ready.
+    from ragbot.runtime.bundle import (
+        EMBEDDING_BLOCKED,
+        MODEL_BLOCKED,
+        BundleValidation,
+        SectionResult,
+    )
+
+    cached = BundleValidation(
+        manifest=None,
+        generation=SectionResult(
+            False,
+            MODEL_BLOCKED,
+            ("generation_model: SHA-256 mismatch for 'model.gguf'",),
+        ),
+        embedding=SectionResult(
+            False,
+            EMBEDDING_BLOCKED,
+            ("embedding.artifact: SHA-256 mismatch for 'model.safetensors'",),
+        ),
+    )
+    gen = _generation_dep(tmp_path, validation=cached)
+    assert gen.status == "blocked"  # type: ignore[attr-defined]
+    assert MODEL_BLOCKED in (gen.detail or "")  # type: ignore[attr-defined]
+    assert "SHA-256 mismatch" in (gen.detail or "")  # type: ignore[attr-defined]
+    emb = _embedding_dep(tmp_path, validation=cached)
+    assert emb.status == "blocked"  # type: ignore[attr-defined]
+    assert EMBEDDING_BLOCKED in (emb.detail or "")  # type: ignore[attr-defined]
 
 
 def test_generation_capability_states(tmp_path: Path) -> None:
@@ -183,4 +254,39 @@ def test_generation_capability_states(tmp_path: Path) -> None:
         _generation_status(tmp_path, _StubSupervisor(state="failed")) == "unavailable"
     )
     assert _generation_status(tmp_path, _StubSupervisor(state="ready")) == "ready"
-    assert _generation_status(tmp_path, _StubSupervisor(state="starting")) == "ready"
+    # Acceptance: starting/unloading are never presented as ready.
+    assert _generation_status(tmp_path, _StubSupervisor(state="starting")) == "starting"
+    assert (
+        _generation_status(tmp_path, _StubSupervisor(state="unloading")) == "unloading"
+    )
+    # Stopped after valid initialization: request-serving ready
+    # (cold-wake capable), explicitly not resident.
+    stopped = _generation_dep(tmp_path, _StubSupervisor(state="stopped"))
+    assert stopped.status == "ready"  # type: ignore[attr-defined]
+    assert "cold-wake" in (stopped.detail or "")  # type: ignore[attr-defined]
+    starting = _generation_dep(tmp_path, _StubSupervisor(state="starting"))
+    assert "not yet resident" in (starting.detail or "")  # type: ignore[attr-defined]
+    ready = _generation_dep(tmp_path, _StubSupervisor(state="ready"))
+    assert "resident" in (ready.detail or "")  # type: ignore[attr-defined]
+
+
+def test_stopped_supervisor_diagnostics_stay_honest(tmp_path: Path) -> None:
+    # Acceptance: a valid-but-stopped supervisor reports
+    # stopped / not resident in diagnostics (health cold-wake
+    # semantics never leak into residency).
+    from ragbot.runtime.supervisor import LaunchOptions, SidecarSupervisor
+
+    supervisor = SidecarSupervisor(
+        executable=tmp_path / "llama-server",
+        model_path=tmp_path / "model.gguf",
+        model_id="fake-qwen:2b",
+        launch_options=LaunchOptions(cpu_threads=2),
+        artifact_ok=True,
+    )
+    try:
+        diagnostics = supervisor.diagnostics()
+        assert diagnostics["state"] == "stopped"
+        assert diagnostics["model_resident"] is False
+        assert diagnostics["artifact_status"] == "ready"
+    finally:
+        supervisor.stop()

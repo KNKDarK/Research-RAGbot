@@ -11,7 +11,18 @@ HTTP at all. It never contacts Qdrant or the model sidecar.
   provider state from the lifespan (hash-verified at startup);
   ``qdrant`` — probed live (short timeout) once the database is
   initialized: ``ready`` or ``unavailable`` (never reported ready
-  from configuration alone);
+  from configuration alone).
+
+Readiness here is *request-serving* readiness, not warm-model
+residency: ``generation: ready`` means startup validation succeeded
+and a request can be accepted (cold-waking the sidecar from
+``stopped``). The live lifecycle (``starting|ready|stopped|
+unloading|failed``) and ``model_resident`` are reported by
+``GET /api/v1/runtime`` under ``generation_runtime``; runtime
+``ready`` is reached only after health + ownership checks pass.
+``starting``/``unloading`` never report ``ready``, and without a
+supervisor (or the cached startup validation) the embedded
+dependencies never report ``ready`` from disk presence alone.
 * ``index`` — indexing capability derived from the active manifest
   plus live probes: ``ready`` | ``unavailable`` | ``not_configured``
   | ``not_initialized`` | ``rebuild_required``.
@@ -34,7 +45,6 @@ from ragbot.config import Settings
 from ragbot.ingestion.indexing import build_components
 from ragbot.providers.qdrant import QdrantError, QdrantVectorIndex
 from ragbot.providers.reranking import LocalCrossEncoderReranker
-from ragbot.runtime.bundle import validate_bundle
 from ragbot.storage.catalog import IndexManifestRepository
 from ragbot.storage.database import fts5_available
 from ragbot.storage.records import IndexManifestStatus
@@ -169,23 +179,29 @@ def _index_capability(
 def _generation_capability(request: Request) -> DependencyStatus:
     """Embedded generation capability; never gates overall readiness.
 
-    Uses the lifespan supervisor's startup-validated artifact state.
-    Without a supervisor (defensive fallback), falls back to a
-    hash-free bundle presence check — readiness never launches the
-    sidecar or performs inference.
+    Request-serving readiness, not warm-model residency (see module
+    docstring): ``ready`` requires startup-validated artifacts and
+    means a request can be accepted — from ``stopped`` it cold-wakes
+    the sidecar. ``starting``/``unloading`` are reported verbatim,
+    never as ``ready``. Without a supervisor, only the cached
+    startup validation is consulted: disk presence alone (no
+    per-request re-validation) never yields ``ready``, and a cached
+    failed validation reports ``blocked``.
     """
-    settings: Settings = request.app.state.settings
     supervisor = getattr(request.app.state, "embedded_supervisor", None)
     if supervisor is None:
-        validation = validate_bundle(
-            settings.resolved_runtime_bundle_dir, verify_hashes=False
+        cached = getattr(request.app.state, "embedded_bundle_validation", None)
+        if cached is not None and not cached.generation_ok:
+            detail = cached.generation.code or "MODEL_ARTIFACT_BLOCKED"
+            if cached.generation.reasons:
+                detail = f"{detail}: {cached.generation.reasons[0]}"
+            return DependencyStatus(status="blocked", detail=detail)
+        detail = (
+            "embedded bundle validated at startup; supervisor not initialized"
+            if cached is not None
+            else "embedded runtime not initialized or validated"
         )
-        if validation.generation_ok:
-            return DependencyStatus(status="ready", detail="embedded bundle present")
-        detail = validation.generation.code or "MODEL_ARTIFACT_BLOCKED"
-        if validation.generation.reasons:
-            detail = f"{detail}: {validation.generation.reasons[0]}"
-        return DependencyStatus(status="blocked", detail=detail)
+        return DependencyStatus(status="unavailable", detail=detail)
     if not supervisor.artifact_ok:
         detail = "MODEL_ARTIFACT_BLOCKED"
         if supervisor.artifact_reasons:
@@ -198,25 +214,51 @@ def _generation_capability(request: Request) -> DependencyStatus:
             status="unavailable",
             detail=f"embedded runtime failed to start (model {model!r})",
         )
+    if state == "starting":
+        return DependencyStatus(
+            status="starting",
+            detail=f"embedded runtime starting (model {model!r} not yet resident)",
+        )
+    if state == "unloading":
+        return DependencyStatus(
+            status="unloading",
+            detail=(
+                f"embedded runtime unloading (model {model!r} not resident; "
+                "cold-wake on next request)"
+            ),
+        )
+    if state == "stopped":
+        return DependencyStatus(
+            status="ready",
+            detail=f"model {model!r} validated; sidecar stopped (cold-wake on request)",
+        )
+    # state == "ready": reached only after health + ownership checks.
     return DependencyStatus(
-        status="ready", detail=f"model {model!r} present (sidecar {state})"
+        status="ready", detail=f"model {model!r} resident (sidecar ready)"
     )
 
 
 def _embedding_capability(request: Request) -> DependencyStatus:
-    """Embedded embedding capability; never gates overall readiness."""
-    settings: Settings = request.app.state.settings
+    """Embedded embedding capability; never gates overall readiness.
+
+    Same evidence rule as generation: without a provider, only the
+    cached startup validation is consulted — disk presence alone
+    never yields ``ready`` (and nothing is re-hashed per request).
+    """
     provider = getattr(request.app.state, "embedding_provider", None)
     if provider is None:
-        validation = validate_bundle(
-            settings.resolved_runtime_bundle_dir, verify_hashes=False
+        cached = getattr(request.app.state, "embedded_bundle_validation", None)
+        if cached is not None and not cached.embedding_ok:
+            detail = cached.embedding.code or "EMBEDDING_ARTIFACT_BLOCKED"
+            if cached.embedding.reasons:
+                detail = f"{detail}: {cached.embedding.reasons[0]}"
+            return DependencyStatus(status="blocked", detail=detail)
+        detail = (
+            "embedded bundle validated at startup; embedding provider not initialized"
+            if cached is not None
+            else "embedded embedding provider not initialized or validated"
         )
-        if validation.embedding_ok:
-            return DependencyStatus(status="ready", detail="embedded bundle present")
-        detail = validation.embedding.code or "EMBEDDING_ARTIFACT_BLOCKED"
-        if validation.embedding.reasons:
-            detail = f"{detail}: {validation.embedding.reasons[0]}"
-        return DependencyStatus(status="blocked", detail=detail)
+        return DependencyStatus(status="unavailable", detail=detail)
     if not provider.artifact_ok:
         detail = "EMBEDDING_ARTIFACT_BLOCKED"
         if provider.artifact_reasons:
