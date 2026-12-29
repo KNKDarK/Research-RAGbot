@@ -1,7 +1,7 @@
 """Qdrant server-mode vector index access (Phase 3).
 
-Implemented on the standard-library HTTP client like the Ollama
-client: no SDK dependency, and tests inject a fake ``Transport`` so
+Implemented on the standard-library HTTP client like the other
+first-party providers: no SDK dependency, and tests inject a fake ``Transport`` so
 no Qdrant server or network is needed. This talks to a Qdrant
 *server* configured by ``RAG_QDRANT_URL`` (loopback by default);
 Qdrant local/embedded mode is deliberately **not** supported.

@@ -1,7 +1,7 @@
 """Phase 3 API tests: readiness index states + index status endpoint.
 
 Probes are monkeypatched/faked — deterministic on any machine,
-whether or not real Ollama/Qdrant happen to be running.
+whether or not real Qdrant happens to be running.
 """
 
 from __future__ import annotations
@@ -27,7 +27,8 @@ def api(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[TestClient, Settings, FakeVectorIndex]]:
     vector_index = FakeVectorIndex()
-    monkeypatch.setattr(health_module, "_ollama_available", lambda s: True)
+    fake_embedder = FakeEmbedder(dimension=4)
+    fake_embedder.artifact_ok = True  # type: ignore[attr-defined]
     monkeypatch.setattr(health_module, "_qdrant_available", lambda s: True)
     monkeypatch.setattr(
         indexing_module,
@@ -42,16 +43,20 @@ def api(
     )
     app = create_app(settings)
     with TestClient(app) as client:
+        # Health derives fingerprint identity from the live embedding
+        # provider; substitute the deterministic fake for the blocked
+        # production provider (no bundle in the temp app-data dir).
+        app.state.embedding_provider = fake_embedder
         yield client, settings, vector_index
 
 
 def _seed_active_manifest(
     database: Database, settings: Settings, vector_index: FakeVectorIndex
 ) -> object:
-    # Health/ops compute components with the production Ollama identity,
-    # so the seeding embedder must declare the same provider name.
+    # Health/ops compute components from the live embedding provider
+    # identity; the seeding embedder uses the same FakeEmbedder
+    # defaults the fixture installed on app.state.
     embedder = FakeEmbedder(4, model="fake-embed")
-    embedder.provider_name = "ollama"
     service = IndexingService(database, settings, embedder, vector_index)
     return service.ensure_active_index()
 
@@ -60,8 +65,8 @@ def test_readiness_index_not_initialized_without_manifest(api) -> None:
     client, _settings, _vi = api
     body = client.get("/api/v1/health/ready").json()
     assert body["dependencies"]["index"]["status"] == "not_initialized"
-    # Probes patched reachable: ollama/qdrant report ready honestly.
-    assert body["dependencies"]["ollama"]["status"] == "ready"
+    # Probes patched reachable: embedding/qdrant report ready honestly.
+    assert body["dependencies"]["embedding"]["status"] == "ready"
     assert body["dependencies"]["qdrant"]["status"] == "ready"
 
 
@@ -102,13 +107,11 @@ def test_readiness_index_rebuild_required_on_config_mismatch(api) -> None:
     client, settings, vector_index = api
     app = client.app  # type: ignore[attr-defined]
     _seed_active_manifest(app.state.database, settings, vector_index)
-    # Change the configured embedding model on the live app.
-    app.state.settings = Settings.from_env(
-        {
-            "RAG_APP_DATA_DIR": str(settings.app_data_dir),
-            "RAG_EMBED_MODEL": "different-model",
-        }
-    )
+    # Change the live embedding provider identity: the active
+    # index fingerprint no longer matches the configured provider.
+    other = FakeEmbedder(4, model="different-model")
+    other.artifact_ok = True  # type: ignore[attr-defined]
+    app.state.embedding_provider = other
     body = client.get("/api/v1/health/ready").json()
     assert body["dependencies"]["index"]["status"] == "rebuild_required"
 
@@ -176,6 +179,5 @@ def test_health_liveness_never_probes(api, monkeypatch: pytest.MonkeyPatch) -> N
     def explode(settings):  # pragma: no cover - must never be called
         raise AssertionError("liveness probed a dependency")
 
-    monkeypatch.setattr(health_module, "_ollama_available", explode)
     monkeypatch.setattr(health_module, "_qdrant_available", explode)
     assert client.get("/api/v1/health").json() == {"status": "ok"}

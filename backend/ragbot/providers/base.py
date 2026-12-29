@@ -1,7 +1,8 @@
 """Provider interfaces for the target backend.
 
 Services in later phases depend on these protocols, never on a concrete
-provider (Ollama, llama.cpp, a reranker runtime, ...), so swapping or
+provider (llama.cpp sidecar, local embedding runtime, reranker
+runtime, ...), so swapping or
 faking a provider in tests does not touch application logic.
 """
 

@@ -37,22 +37,19 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ragbot.config import Settings
 from ragbot.ingestion.chunking import CHUNKER_VERSION
 from ragbot.ingestion.parser import KNOWN_PARSER_VERSIONS
 from ragbot.providers.base import EmbeddingProvider
-from ragbot.providers.ollama import (
+from ragbot.providers.embedding import (
     EMBED_INPUT_SERIALIZATION,
     EMBED_NORMALIZATION,
-)
-from ragbot.providers.ollama import (
-    OllamaError as OllamaProviderError,
-)
-from ragbot.providers.ollama import (
-    OllamaUnavailable as OllamaProviderUnavailable,
+    EmbeddingProviderError,
+    EmbeddingRuntimeUnavailable,
+    bundle_embedding_identity,
 )
 from ragbot.providers.qdrant import (
     QdrantError,
@@ -182,6 +179,7 @@ class IndexComponents:
     child_chunk_overlap: int
     parent_target_size: int
     payload_schema: str
+    embedding_extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self, *, include_dimension: bool = True) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -197,6 +195,7 @@ class IndexComponents:
             "child_chunk_overlap": self.child_chunk_overlap,
             "parent_target_size": self.parent_target_size,
             "payload_schema": self.payload_schema,
+            "embedding_extra": dict(self.embedding_extra),
         }
         if include_dimension:
             data["dimension"] = self.dimension
@@ -211,18 +210,32 @@ def build_components(
     settings: Settings,
     *,
     dimension: int | None,
-    embedding_provider: str = "ollama",
+    embedding_provider: str = "embedded_local",
+    embedding_model: str | None = None,
     input_serialization: str = EMBED_INPUT_SERIALIZATION,
-    normalization: str = EMBED_NORMALIZATION,
+    normalization: str | None = None,
+    embedding_extra: dict[str, Any] | None = None,
 ) -> IndexComponents:
     """Fingerprint components for a configuration (no provider contact).
 
     The indexing service passes the embedder's declared identity; the
-    health endpoint uses the Ollama defaults (the production embedder).
+    health endpoint derives identity from the bundle manifest only
+    (parse, no hashing, no model load). An unparseable/absent bundle
+    yields an identity that cannot match any stored index.
     """
+    if embedding_model is None or embedding_extra is None or normalization is None:
+        manifest_model, manifest_extra, manifest_norm = bundle_embedding_identity(
+            settings.resolved_runtime_bundle_dir
+        )
+        if embedding_model is None:
+            embedding_model = manifest_model or "unconfigured"
+        if embedding_extra is None:
+            embedding_extra = manifest_extra
+        if normalization is None:
+            normalization = manifest_norm
     return IndexComponents(
         embedding_provider=embedding_provider,
-        embedding_model=settings.embed_model,
+        embedding_model=embedding_model,
         distance=DISTANCE,
         dimension=dimension,
         input_serialization=input_serialization,
@@ -234,6 +247,7 @@ def build_components(
         child_chunk_overlap=settings.child_chunk_overlap,
         parent_target_size=settings.parent_target_size,
         payload_schema=PAYLOAD_SCHEMA_VERSION,
+        embedding_extra=dict(embedding_extra),
     )
 
 
@@ -285,7 +299,7 @@ def _is_transient(exc: BaseException) -> bool:
     if isinstance(
         exc,
         (
-            OllamaProviderUnavailable,
+            EmbeddingRuntimeUnavailable,
             QdrantUnavailable,
             TimeoutError,
             ConnectionError,
@@ -331,7 +345,11 @@ class IndexingService:
         return build_components(
             self._settings,
             dimension=dimension,
-            embedding_provider=str(getattr(self._embedder, "provider_name", "ollama")),
+            embedding_provider=str(
+                getattr(self._embedder, "provider_name", "embedded_local")
+            ),
+            embedding_model=getattr(self._embedder, "model_id", None)
+            or getattr(self._embedder, "model", None),
             input_serialization=str(
                 getattr(
                     self._embedder, "input_serialization", EMBED_INPUT_SERIALIZATION
@@ -339,6 +357,9 @@ class IndexingService:
             ),
             normalization=str(
                 getattr(self._embedder, "normalization", EMBED_NORMALIZATION)
+            ),
+            embedding_extra=dict(
+                getattr(self._embedder, "fingerprint_extra", {}) or {}
             ),
         )
 
@@ -388,7 +409,7 @@ class IndexingService:
             return self._probed_dimension
         try:
             raw = self._embedder.embed([DIMENSION_PROBE_TEXT])
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             if _is_transient(exc):
                 raise IndexUnavailableError(
                     f"embedding provider unavailable while probing dimension: {exc}"
@@ -419,7 +440,7 @@ class IndexingService:
         """
         try:
             info = self._vector_index.collection_info(collection_name)
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             if _is_transient(exc):
                 raise IndexUnavailableError(
                     f"Qdrant unavailable while inspecting {collection_name!r}: {exc}"
@@ -432,7 +453,7 @@ class IndexingService:
                 self._vector_index.create_collection(
                     collection_name, dimension=dimension, distance=DISTANCE
                 )
-            except (OllamaProviderError, QdrantError) as exc:
+            except (EmbeddingProviderError, QdrantError) as exc:
                 if _is_transient(exc):
                     raise IndexUnavailableError(
                         f"Qdrant unavailable while creating {collection_name!r}: {exc}"
@@ -456,7 +477,7 @@ class IndexingService:
             self._vector_index.ensure_payload_indexes(
                 collection_name, PAYLOAD_INDEX_FIELDS
             )
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             if _is_transient(exc):
                 raise IndexUnavailableError(
                     f"Qdrant unavailable while indexing payload of "
@@ -471,7 +492,7 @@ class IndexingService:
     ) -> list[list[float]]:
         try:
             raw = self._embedder.embed(texts)
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             raise IndexingError(f"embedding failed: {exc}") from exc
         return self._validate_vectors(
             raw, len(texts), expected_dimension=expected_dimension, context="embedding"
@@ -480,7 +501,7 @@ class IndexingService:
     def _upsert(self, collection_name: str, points: list[VectorPoint]) -> None:
         try:
             self._vector_index.upsert_points(collection_name, points, wait=True)
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             raise IndexingError(
                 f"Qdrant upsert into {collection_name!r} failed: {exc}"
             ) from exc
@@ -533,7 +554,7 @@ class IndexingService:
                 f"embedding/index configuration conflicts with the active index "
                 f"{active.index_version!r} (changed: {', '.join(changed)}; "
                 f"active model={active.embedding_model!r}, configured "
-                f"model={self._settings.embed_model!r}). Refusing to write into "
+                f"model={now.get('embedding_model')!r}). Refusing to write into "
                 "the active collection — run an explicit rebuild "
                 "(python -m ragbot.index_admin rebuild) or restore the "
                 "previous configuration"
@@ -542,7 +563,7 @@ class IndexingService:
     def _check_active_in_qdrant(self, active: IndexManifestRecord) -> None:
         try:
             available = self._vector_index.is_available()
-        except (OllamaProviderError, QdrantError):
+        except (EmbeddingProviderError, QdrantError):
             available = False
         if not available:
             raise IndexUnavailableError(
@@ -550,7 +571,7 @@ class IndexingService:
             )
         try:
             info = self._vector_index.collection_info(active.collection_name)
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             if _is_transient(exc):
                 raise IndexUnavailableError(
                     f"Qdrant unavailable while inspecting the active collection: {exc}"
@@ -575,7 +596,7 @@ class IndexingService:
             target = self._vector_index.alias_target(
                 self._settings.qdrant_collection_alias
             )
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             if _is_transient(exc):
                 raise IndexUnavailableError(
                     f"Qdrant unavailable while checking the alias: {exc}"
@@ -655,7 +676,7 @@ class IndexingService:
             self._vector_index.set_alias(
                 self._settings.qdrant_collection_alias, collection_name
             )
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             if _is_transient(exc):
                 raise IndexUnavailableError(
                     f"Qdrant unavailable while setting the alias: {exc}"
@@ -696,7 +717,7 @@ class IndexingService:
             target = self._vector_index.alias_target(
                 self._settings.qdrant_collection_alias
             )
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             if _is_transient(exc):
                 return {
                     "reconciled": False,
@@ -850,7 +871,7 @@ class IndexingService:
                 document_id=document_id,
                 index_version=manifest.index_version,
             )
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             raise IndexingError(
                 f"post-upsert verification count failed: {exc}"
             ) from exc
@@ -889,12 +910,12 @@ class IndexingService:
             raise IndexingError(f"embedding provider probe failed: {exc}") from exc
         if not embedder_up:
             raise IndexUnavailableError(
-                "embedding provider (Ollama) is unavailable; indexing deferred "
+                "embedding provider (embedded bundle) is unavailable; indexing deferred "
                 "until it responds (document stays awaiting_indexing)"
             )
         try:
             qdrant_up = self._vector_index.is_available()
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             if _is_transient(exc):
                 raise IndexUnavailableError(f"Qdrant unavailable: {exc}") from exc
             raise IndexingError(f"Qdrant probe failed: {exc}") from exc
@@ -1205,7 +1226,7 @@ class IndexingService:
                         f"staging validation failed for document {document_id!r}: "
                         f"expected {expected} points, found {found}"
                     )
-        except (OllamaProviderError, QdrantError) as exc:
+        except (EmbeddingProviderError, QdrantError) as exc:
             raise IndexingError(
                 f"staging validation could not complete: {exc}"
             ) from exc
@@ -1227,7 +1248,7 @@ class IndexingService:
                 alias_target = self._vector_index.alias_target(
                     self._settings.qdrant_collection_alias
                 )
-            except (OllamaProviderError, QdrantError):
+            except (EmbeddingProviderError, QdrantError):
                 alias_target = None
         config_matches: bool | None = None
         if active is not None:
@@ -1244,7 +1265,7 @@ class IndexingService:
                 try:
                     info = self._vector_index.collection_info(active.collection_name)
                     active_points = info.points_count if info is not None else None
-                except (OllamaProviderError, QdrantError):
+                except (EmbeddingProviderError, QdrantError):
                     active_points = None
         pending_activation = False
         if alias_target is not None:
@@ -1271,7 +1292,9 @@ class IndexingService:
                 if active is not None
                 else None
             ),
-            "configured_embedding_model": self._settings.embed_model,
+            "configured_embedding_model": getattr(self._embedder, "model_id", None)
+            or bundle_embedding_identity(self._settings.resolved_runtime_bundle_dir)[0]
+            or "unconfigured",
             "config_matches": config_matches,
             "rebuild_required": config_matches is False,
             "maintenance_mode": self.maintenance_enabled(),

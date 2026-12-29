@@ -9,7 +9,7 @@ Usage:
     python -m ragbot.evaluate --mode sqlite --allow-live \\
         --dataset path/to/dataset.json --output artifacts/report.json
 
-    # Dataset against the real configured stack (Ollama + Qdrant),
+    # Dataset against the real configured stack (embedded bundle + Qdrant),
     # read-only; requires the explicit --allow-live opt-in:
     python -m ragbot.evaluate --mode live --allow-live \\
         --dataset path/to/dataset.json --output artifacts/report.json
@@ -66,11 +66,12 @@ from ragbot.evaluation.runner import (
 )
 from ragbot.evaluation.smoke import (
     SMOKE_DIMENSION,
+    SMOKE_EMBED_MODEL,
     SmokeEmbedder,
     SmokeVectorIndex,
     build_smoke_fixture,
 )
-from ragbot.providers.ollama import OllamaClient
+from ragbot.providers.embedding import build_embedding_provider
 from ragbot.providers.qdrant import QdrantVectorIndex
 from ragbot.providers.reranking import LocalCrossEncoderReranker
 from ragbot.retrieval.service import RetrievalError, RetrievalService
@@ -191,7 +192,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="fakes",
         help="fakes: synthetic smoke fixture in temp storage (default); "
         "sqlite: configured database, lexical leg only; "
-        "live: configured Ollama + Qdrant (read-only)",
+        "live: configured embedded bundle + Qdrant (read-only)",
     )
     run.add_argument(
         "--allow-live",
@@ -299,12 +300,12 @@ def _resolve_execution(
             dataset_hash=fixture.content_hash,
             embedding={
                 "provider": "smoke-fake-embedder",
-                "model": settings.embed_model,
+                "model": SMOKE_EMBED_MODEL,
                 "dimension": SMOKE_DIMENSION,
             },
             environment={
                 "mode": "fakes",
-                "ollama": "not_applicable",
+                "embedding": "not_applicable",
                 "qdrant": "not_applicable",
             },
             active_index=_active_index(fixture.database),
@@ -337,7 +338,7 @@ def _resolve_execution(
     )
 
     if args.mode == "sqlite":
-        embedder: Any = SmokeEmbedder(model=settings.embed_model, available=False)
+        embedder: Any = SmokeEmbedder(available=False)
         vector_index: Any = SmokeVectorIndex(available=False)
         embedding: dict[str, Any] = {
             "provider": "smoke-fake-unavailable",
@@ -346,27 +347,27 @@ def _resolve_execution(
         }
         environment = {
             "mode": "sqlite",
-            "ollama": "not_applicable",
+            "embedding": "not_applicable",
             "qdrant": "not_applicable",
         }
     else:  # live
-        embedder = OllamaClient(settings, timeout=settings.embedding_timeout_seconds)
+        embedder = build_embedding_provider(settings)
         vector_index = QdrantVectorIndex(
             settings, timeout=settings.qdrant_timeout_seconds
         )
         embedding = {
-            "provider": "ollama",
-            "model": settings.embed_model,
+            "provider": "embedded_local",
+            "model": embedder.model_id,
             "dimension": None,
         }
         environment = {"mode": "live"}
-        for label, client in (("ollama", embedder), ("qdrant", vector_index)):
-            try:
-                environment[label] = (
-                    "verified" if client.is_available() else "unavailable"
-                )
-            except Exception:  # noqa: BLE001 - recorded, per-query errors carry detail
-                environment[label] = "error"
+        environment["embedding"] = "verified" if embedder.artifact_ok else "blocked"
+        try:
+            environment["qdrant"] = (
+                "verified" if vector_index.is_available() else "unavailable"
+            )
+        except Exception:  # noqa: BLE001 - recorded, per-query errors carry detail
+            environment["qdrant"] = "error"
 
     active_index = _active_index(database)
     if active_index is not None and embedding.get("dimension") is None:

@@ -452,7 +452,7 @@ def stream_chat(
             409,
             "generation_not_configured",
             str(exc),
-            hint="set RAG_LLM_MODEL to the exact tag from `ollama list`; "
+            hint="MODEL_ARTIFACT_BLOCKED: supply a verified embedded bundle via RAG_RUNTIME_BUNDLE_DIR; "
             "search and document APIs work without it",
         ) from exc
     except GenerationBusy as exc:

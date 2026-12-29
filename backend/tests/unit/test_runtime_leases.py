@@ -23,7 +23,7 @@ from ragbot.generation.service import GenerationService, StreamToken
 from ragbot.ingestion.import_service import DocumentImportService
 from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import IngestionWorker
-from ragbot.providers.ollama import OllamaError
+from ragbot.providers.llama_cpp import LlamaCppError
 from ragbot.reasoning.evidence import MultiPaperEvidenceService
 from ragbot.retrieval.service import RetrievalService
 from ragbot.runtime.leases import (
@@ -437,7 +437,7 @@ def test_single_provider_failure_releases_lease(
     repo = RuntimeLeaseRepository(database)
     manager = InteractiveLeaseManager(repo, settings, metrics)
     retrieval = _retrieval(database, settings, embedder, vector_index)
-    generator = FakeGenerationProvider([OllamaError("provider exploded")])
+    generator = FakeGenerationProvider([LlamaCppError("provider exploded")])
     service = _single_service(
         database,
         settings,

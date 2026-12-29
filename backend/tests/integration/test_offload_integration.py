@@ -3,7 +3,7 @@
 Each test is separately gated and self-skips cleanly when its
 prerequisites are absent — a skip is NOT verification:
 
-- capability inspection: needs a reachable local Ollama server.
+- capability inspection: needs a verified embedded bundle.
 - CPU benchmark: additionally needs ``RAGBOT_LIVE_BENCHMARK=1`` and
   the exact configured model already installed (never pulls).
 - NVIDIA inspection: needs ``RAGBOT_NVIDIA_BENCHMARK=1`` and
@@ -24,10 +24,8 @@ from pathlib import Path
 import pytest
 
 from ragbot.config import Settings
-from ragbot.providers.ollama import OllamaClient
 from ragbot.runtime.benchmark import BenchmarkEngine
-from ragbot.runtime.capabilities import OllamaAdapter
-from ragbot.runtime.profiles import build_provider_default_spec
+from ragbot.runtime.profiles import build_embedded_default_spec
 from ragbot.runtime.telemetry import (
     GPU_STATUSES,
     NvidiaSmiGpuCollector,
@@ -36,6 +34,10 @@ from ragbot.runtime.telemetry import (
 )
 from ragbot.storage.database import Database
 from ragbot.storage.offload_profiles import OffloadProfileRepository
+from tests.integration.embedded_live import (
+    build_live_generation,
+    require_generation_bundle,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -44,22 +46,19 @@ def _settings(tmp_path: Path) -> Settings:
     return Settings.from_env({"RAG_APP_DATA_DIR": str(tmp_path / "offload-appdata")})
 
 
-def _reachable_client(settings: Settings) -> OllamaClient:
-    client = OllamaClient(settings, timeout=5.0)
-    if not client.is_available():
-        pytest.skip("local Ollama server is not reachable")
-    return client
+def _reachable_bundle(settings: Settings):  # type: ignore[no-untyped-def]
+    return require_generation_bundle(settings)
 
 
-def test_capability_inspection_when_ollama_reachable(tmp_path: Path) -> None:
+def test_capability_inspection_when_bundle_verified(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    client = _reachable_client(settings)
-    adapter = OllamaAdapter(client, settings, probe_client=client)
+    _reachable_bundle(settings)
+    _supervisor, _provider, adapter = build_live_generation(settings)
     caps = adapter.capabilities()
-    # Honest Phase 7B stance against a real server.
-    assert caps.explicit_layer_control == "unsupported"
-    assert caps.placement_management == "provider_managed"
-    assert caps.gpu_layer_request is False
+    # Honest embedded stance against a verified bundle.
+    assert caps.explicit_layer_control == "supported"
+    assert caps.placement_management == "explicit"
+    assert caps.gpu_layer_request is True
     assert adapter.reliable_layer_count("any-model") is None
     catalog = adapter.model_catalog()
     assert catalog is None or isinstance(catalog, list)
@@ -69,18 +68,10 @@ def test_cpu_benchmark_when_explicitly_enabled(tmp_path: Path) -> None:
     if os.environ.get("RAGBOT_LIVE_BENCHMARK") != "1":
         pytest.skip("set RAGBOT_LIVE_BENCHMARK=1 to run a real benchmark")
     settings = _settings(tmp_path)
-    client = _reachable_client(settings)
-    adapter = OllamaAdapter(
-        OllamaClient(settings, timeout=settings.generation_timeout_seconds),
-        settings,
-        probe_client=client,
-    )
+    _supervisor, _provider, adapter = build_live_generation(settings)
     model = adapter.configured_model()
     if model is None:
-        pytest.skip("RAG_LLM_MODEL is not configured")
-    catalog = adapter.model_catalog()
-    if catalog is None or model not in catalog:
-        pytest.skip(f"model {model!r} not installed locally; never pulling")
+        pytest.skip("MODEL_ARTIFACT_BLOCKED: no verified generation model")
 
     database = Database(settings.resolved_database_path)
     database.initialize(
@@ -91,7 +82,7 @@ def test_cpu_benchmark_when_explicitly_enabled(tmp_path: Path) -> None:
     snapshot = telemetry.collect(force=True)
     from ragbot.runtime.profiles import fingerprint_from_snapshot
 
-    spec = build_provider_default_spec(
+    spec = build_embedded_default_spec(
         adapter,
         settings,
         fingerprint_from_snapshot(snapshot),
@@ -117,18 +108,19 @@ def test_nvidia_inspection_when_explicitly_enabled() -> None:
     info = NvidiaSmiGpuCollector().collect_gpu()
     assert info.status in GPU_STATUSES
     # Detection alone proves nothing about offload control; the
-    # adapter stance must remain provider-managed/unsupported.
+    # embedded adapter stance stays explicit/supported.
     settings = Settings.from_env()
-    caps = OllamaAdapter(OllamaClient(settings), settings).capabilities()
-    assert caps.explicit_layer_control == "unsupported"
+    _supervisor, _provider, caps_adapter = build_live_generation(settings)
+    caps = caps_adapter.capabilities()
+    assert caps.explicit_layer_control == "supported"
 
 
 def test_amd_inspection_when_explicitly_enabled() -> None:
     if os.environ.get("RAGBOT_AMD_BENCHMARK") != "1":
         pytest.skip("set RAGBOT_AMD_BENCHMARK=1 for AMD/ROCm inspection")
     settings = Settings.from_env()
-    client = _reachable_client(settings)
-    caps = OllamaAdapter(client, settings).capabilities()
-    # Phase 7B implements no ROCm adapter: report honestly.
-    assert caps.explicit_layer_control == "unsupported"
-    assert caps.placement_management == "provider_managed"
+    _supervisor, _provider, adapter = build_live_generation(settings)
+    caps = adapter.capabilities()
+    # No ROCm adapter is implemented: report honestly.
+    assert caps.explicit_layer_control == "supported"
+    assert caps.placement_management == "explicit"

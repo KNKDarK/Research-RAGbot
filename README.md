@@ -489,11 +489,13 @@ Runtime-generated application data should ultimately reside in the operating sys
 
 ## Configuration
 
-Use the exact Qwen model identifier reported by the local Ollama installation. Do not assume or invent an Ollama tag.
-
-```bash
-ollama list
-```
+Generation and embedding identities come only from an operator-supplied,
+verified embedded runtime bundle: a `bundle-manifest.json` plus
+hash-verified llama.cpp runtime, generation GGUF model, and embedding
+artifacts. Do not invent model identities, revisions, hashes, or
+licenses. The backend never downloads or pulls artifacts; absent or
+invalid ones fail closed with `MODEL_ARTIFACT_BLOCKED` /
+`EMBEDDING_ARTIFACT_BLOCKED`.
 
 Example environment configuration:
 
@@ -502,16 +504,14 @@ RAG_ENV=development
 RAG_BIND_HOST=127.0.0.1
 RAG_API_PORT=8000
 
-RAG_LLM_MODEL=replace_with_exact_local_qwen_3_5_2b_tag
-RAG_EMBED_MODEL=bge-m3
+RAG_RUNTIME_BUNDLE_DIR=/path/to/verified-runtime-bundle
 RAG_RERANKER_MODEL=BAAI/bge-reranker-v2-m3
 RAG_RERANKER_ENABLED=true
 
-RAG_RUNTIME_PROVIDER=ollama
 RAG_EXECUTION_MODE=auto
 
-RAG_NUM_CTX=8192
-RAG_NUM_PREDICT=1024
+RAG_NUM_CTX=4096
+RAG_NUM_PREDICT=768
 RAG_TEMPERATURE=0.1
 
 RAG_QDRANT_URL=http://127.0.0.1:6333
@@ -524,15 +524,11 @@ RAG_OFFLOAD_MAX_LAYER_STEP=2
 RAG_OFFLOAD_MIN_IMPROVEMENT=0.15
 ```
 
-Execution modes:
-
-```text
-auto           CPU-safe startup with verified GPU assistance
-cpu            Disable GPU acceleration
-gpu-preferred  Prefer verified GPU profiles, retaining CPU fallback
-```
-
-Changing hardware placement does not require reindexing when the embedding model, preprocessing, and normalization remain unchanged.
+Execution mode is recorded metadata for diagnostics and manual
+profiles. Autonomous GPU selection/offloading is not implemented:
+the embedded sidecar launches with explicit options (CPU-safe default
+profile: GPU layers 0). Changing hardware placement does not require
+reindexing when the embedding bundle identity remains unchanged.
 
 ---
 
@@ -542,7 +538,6 @@ Changing hardware placement does not require reindexing when the embedding model
 - Node.js 20+
 - pnpm
 - Rust and the Tauri platform prerequisites
-- Ollama
 - Docker, or a separately managed local Qdrant binary
 - Supported GPU drivers only when GPU acceleration is desired
 
@@ -550,20 +545,19 @@ A GPU is optional.
 
 ### Target development workflow
 
-After setting `RAG_LLM_MODEL` in `backend/.env`:
+After pointing `RAG_RUNTIME_BUNDLE_DIR` at a verified bundle in
+`backend/.env`:
 
 ```bash
 # Start the local vector database
 docker compose up -d qdrant
 
-# Start Ollama in a separate terminal if it is not already running
-ollama serve
-
-# Pull the embedding model
-ollama pull bge-m3
-
-# Pull the exact configured generation model tag
-ollama pull your_exact_qwen_model_tag
+# Supply a verified embedded runtime bundle via RAG_RUNTIME_BUNDLE_DIR
+# (manifest + hash-verified llama.cpp runtime, generation GGUF, and
+# embedding artifacts already on disk). The backend never downloads
+# or pulls artifacts; without a valid bundle, generation and
+# indexing fail closed (MODEL_ARTIFACT_BLOCKED /
+# EMBEDDING_ARTIFACT_BLOCKED).
 ```
 
 Backend:

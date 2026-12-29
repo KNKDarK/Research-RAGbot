@@ -1,9 +1,9 @@
 {
   "active_index": {
-    "collection_name": "ragbot-idx-3e3ffe66cd216d8e",
+    "collection_name": "ragbot-idx-efe0b0ea830fbb70",
     "document_count": 0,
     "embedding_model": "smoke-fake-embed",
-    "index_version": "idx-3e3ffe66cd216d8e",
+    "index_version": "idx-efe0b0ea830fbb70",
     "status": "active",
     "vector_count": 0,
     "vector_dimension": 48
@@ -27,8 +27,8 @@
     "provider": "smoke-fake-embedder"
   },
   "environment_verification": {
+    "embedding": "not_applicable",
     "mode": "fakes",
-    "ollama": "not_applicable",
     "qdrant": "not_applicable"
   },
   "errors": [],

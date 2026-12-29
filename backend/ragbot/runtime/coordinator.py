@@ -3,7 +3,7 @@
 Phase 7A: owns the objects lifespan shares between single-paper and
 multi-paper generation (slot semaphore, cancellation registry),
 the interactive-lease manager/gate, bounded metrics, the telemetry
-service, and the cached Ollama running-model inspection.
+service, and embedded sidecar runtime diagnostics.
 
 Phase 7B: owns the generation admission gate and the idle profile
 transition barrier. Checking idleness and starting a transition is
@@ -13,7 +13,7 @@ transition waits, bounded, for them to finish) or wait bounded
 behind it / receive ``RuntimeTransitioning``. Options therefore
 never change mid-stream, and a request always finishes under the
 profile it started with. This application tracks only its own
-requests — external Ollama clients are outside its control.
+requests — external processes are outside its control.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from ragbot.config import Settings
-from ragbot.providers.ollama import OllamaClient, OllamaError, OllamaUnavailable
 from ragbot.runtime.capabilities import (
     InferenceProviderAdapter,
     UnsupportedProfileError,
@@ -44,6 +43,7 @@ from ragbot.runtime.profiles import (
     fingerprint_from_snapshot,
     is_compatible,
 )
+from ragbot.runtime.supervisor import SidecarSupervisor
 from ragbot.runtime.telemetry import TelemetryService
 from ragbot.storage.catalog import SettingsRepository
 from ragbot.storage.database import Database
@@ -127,7 +127,7 @@ class RuntimeCoordinator:
         *,
         metrics: RuntimeMetrics,
         telemetry: TelemetryService,
-        ollama_client: OllamaClient | None = None,
+        supervisor: SidecarSupervisor | None = None,
         slots: threading.BoundedSemaphore | None = None,
         cancel_events: dict[str, threading.Event] | None = None,
         cancel_lock: threading.Lock | None = None,
@@ -150,10 +150,7 @@ class RuntimeCoordinator:
             self.lease_repository, settings, metrics
         )
         self.background_gate = LeaseBackgroundGate(self.lease_repository, metrics)
-        self._ollama_client = ollama_client
-        self._ps_cache: dict[str, Any] | None = None
-        self._ps_at = 0.0
-        self._ps_lock = threading.Lock()
+        self._supervisor = supervisor
         # Phase 7B: profile transitions + admission gate.
         self._adapter = adapter
         self._profiles = OffloadProfileRepository(database)
@@ -211,6 +208,17 @@ class RuntimeCoordinator:
     def _generation_idle(self) -> bool:
         with self._cond:
             return self._active_admissions == 0 and not self._transitioning
+
+    @property
+    def is_transitioning(self) -> bool:
+        """True while a profile transition barrier is in progress."""
+        with self._cond:
+            return self._transitioning
+
+    @property
+    def active_admissions(self) -> int:
+        with self._cond:
+            return self._active_admissions
 
     # -- profile transitions (Phase 7B) ------------------------------------------
 
@@ -451,47 +459,20 @@ class RuntimeCoordinator:
         except Exception:
             logger.warning("startup profile restore skipped", exc_info=True)
 
-    # -- Ollama running-model inspection (cached, read-only) ----------------------
+    # -- embedded runtime status (read-only) ------------------------------------
 
-    def ollama_running_models(self) -> dict[str, Any]:
-        """Cached ``/api/ps`` inspection; never loads/unloads anything."""
-        if self._ollama_client is None:
-            return {"status": "not_configured", "models": None, "error": None}
-        now = time.monotonic()
-        interval = self.settings.runtime_telemetry_interval_seconds
-        with self._ps_lock:
-            if self._ps_cache is not None and now - self._ps_at < interval:
-                return {**self._ps_cache, "cached": True}
-        result: dict[str, Any]
-        try:
-            models = self._ollama_client.list_running_models()
-            result = {
-                "status": "ok",
-                "models": [model.to_dict() for model in models],
-                "error": None,
+    def embedded_runtime_status(self) -> dict[str, Any]:
+        """Sanitized sidecar status; no paths, ports, or layer claims."""
+        if self._supervisor is None:
+            return {
+                "provider": "embedded_llamacpp",
+                "state": "not_configured",
+                "model_resident": False,
+                "artifact_status": "MODEL_ARTIFACT_BLOCKED",
+                "observed_gpu_placement": "unknown",
+                "autonomous_offload": "not_implemented",
             }
-        except OllamaUnavailable as exc:
-            result = {
-                "status": "unavailable",
-                "models": None,
-                "error": _bounded(str(exc)),
-            }
-        except OllamaError as exc:
-            status = (
-                "unsupported" if getattr(exc, "status", None) == 404 else "unavailable"
-            )
-            result = {"status": status, "models": None, "error": _bounded(str(exc))}
-        except Exception as exc:
-            logger.warning("ollama running-model inspection failed", exc_info=True)
-            result = {
-                "status": "unavailable",
-                "models": None,
-                "error": _bounded(f"{type(exc).__name__}: {exc}"),
-            }
-        with self._ps_lock:
-            self._ps_cache = result
-            self._ps_at = now
-        return {**result, "cached": False}
+        return self._supervisor.diagnostics()
 
     # -- diagnostics ----------------------------------------------------------------
 
@@ -507,7 +488,7 @@ class RuntimeCoordinator:
             "generation_slots": self.settings.generation_slots,
             "metrics": self.metrics.snapshot(),
             "telemetry": snapshot.to_dict() if snapshot is not None else None,
-            "ollama": self.ollama_running_models(),
+            "generation_runtime": self.embedded_runtime_status(),
             "offload": self._offload_diagnostics(snapshot),
         }
 
@@ -563,16 +544,22 @@ class RuntimeCoordinator:
                 self._profiles.count_verified_compatible(fingerprint)
             ),
             "last_benchmark": last_benchmark,
+            "embedded_runtime": self.embedded_runtime_status(),
+            "requested_gpu_layers": int(
+                self._applied_requested_options.get("n_gpu_layers", 0) or 0
+            ),
+            "autonomous_offload": "not_implemented",
             "transition": {
                 "state": "in_progress" if transitioning else "idle",
                 "desired_profile_id": desired if isinstance(desired, str) else None,
                 "last_error": self._last_transition_error,
             },
             "detail": (
-                "manual operator-activated profiles only (Phase 7B); "
-                "autonomous adaptation is not implemented. Requested "
-                "options are reported separately from observed "
-                "placement (unknown unless a benchmark observed it)."
+                "manual operator-activated profiles only; profile "
+                "changes restart the owned sidecar at the idle barrier. "
+                "Requested options are reported separately from "
+                "observed placement (unknown). Autonomous adaptation "
+                "is not implemented."
             ),
         }
 

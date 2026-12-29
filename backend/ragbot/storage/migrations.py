@@ -477,6 +477,27 @@ CREATE INDEX idx_offload_benchmark_runs_profile
 """
 
 
+# Phase embedded-runtime migration (schema v8): historical profiles from
+# the removed external generation provider are preserved for audit but
+# become stale/ineligible for embedded execution; their benchmark runs
+# are untouched. Active/desired selections are cleared so startup can
+# never restore an obsolete-provider profile. No user content, chunks,
+# chats, or citations are modified.
+_EMBEDDED_RUNTIME_SCHEMA = """
+UPDATE offload_profiles
+SET state = 'stale'
+WHERE provider <> 'embedded_llamacpp' AND state <> 'stale';
+
+DELETE FROM settings
+WHERE key IN (
+    'offload.active_profile_id',
+    'offload.active_profile_experimental',
+    'offload.desired_profile_id',
+    'offload.desired_profile_experimental'
+);
+"""
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(version=1, name="initial_schema", sql=_INITIAL_SCHEMA),
     Migration(
@@ -505,6 +526,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=7,
         name="offload_profiles_and_benchmarks",
         sql=_OFFLOAD_PROFILES_SCHEMA,
+    ),
+    Migration(
+        version=8,
+        name="embedded_runtime_historical_profiles_stale",
+        sql=_EMBEDDED_RUNTIME_SCHEMA,
     ),
 )
 

@@ -87,7 +87,11 @@ from ragbot.generation.service import (
     _CancelledSignal,
     validate_query_and_client_id,
 )
-from ragbot.providers.ollama import OllamaError, OllamaUnavailable
+from ragbot.providers.llama_cpp import (
+    ContextBudgetExceeded,
+    LlamaCppError,
+    LlamaCppUnavailable,
+)
 from ragbot.reasoning.evidence import (
     CollectionResponse,
     EvidenceCollectionError,
@@ -99,6 +103,7 @@ from ragbot.reasoning.evidence import (
 )
 from ragbot.retrieval.evidence import EvidenceItem
 from ragbot.retrieval.service import RetrievalService
+from ragbot.runtime.bundle import bundle_generation_identity
 from ragbot.runtime.leases import InteractiveLeaseHandle, InteractiveLeaseManager
 from ragbot.runtime.metrics import RuntimeMetrics
 
@@ -109,6 +114,15 @@ from ragbot.storage.records import GenerationRequestRecord
 from ragbot.storage.states import GenerationRequestStatus
 
 logger = logging.getLogger("ragbot.generation.multi_paper")
+
+
+def _configured_generation_model(generator: object, settings: Settings) -> str | None:
+    """Exact embedded generation model identity, or None when blocked."""
+    model = getattr(generator, "model_id", None)
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    return bundle_generation_identity(settings.resolved_runtime_bundle_dir)
+
 
 __all__ = [
     "MultiPaperGenerationService",
@@ -320,11 +334,12 @@ class MultiPaperGenerationService(GenerationService):
             list(subquestions) if subquestions is not None else None,
             max_subquestions=self._settings.multi_paper_max_subquestions,
         )
-        model = (self._settings.llm_model or "").strip() or None
+        model = _configured_generation_model(self._generator, self._settings)
         if model is None:
             raise GenerationNotConfigured(
-                "generation model is not configured: set RAG_LLM_MODEL to the "
-                "exact model tag reported by `ollama list` (see .env.example)"
+                "generation model artifact blocked: MODEL_ARTIFACT_BLOCKED; "
+                "supply a verified embedded bundle via RAG_RUNTIME_BUNDLE_DIR "
+                "(see .env.example)"
             )
         if self._chats.get_chat(chat_id) is None:
             raise ChatNotFound(f"chat {chat_id!r} not found")
@@ -924,7 +939,7 @@ class MultiPaperGenerationService(GenerationService):
                         provider_info = dict(chunk.info)
                         break
                 if not saw_done:
-                    raise OllamaError("generation stream ended before completion")
+                    raise LlamaCppError("generation stream ended before completion")
             except _CancelledSignal:
                 outcome = GenerationRequestStatus.CANCELLED
             except GeneratorExit:
@@ -939,12 +954,17 @@ class MultiPaperGenerationService(GenerationService):
                     coverage=coverage,
                 )
                 raise
-            except OllamaUnavailable as exc:
+            except ContextBudgetExceeded as exc:
+                outcome = GenerationRequestStatus.FAILED
+                error_code = "CONTEXT_BUDGET_EXCEEDED"
+                retryable = False
+                error_message = _bounded_message(exc)
+            except LlamaCppUnavailable as exc:
                 outcome = GenerationRequestStatus.FAILED
                 error_code = "provider_unavailable"
                 retryable = True
                 error_message = _bounded_message(exc)
-            except OllamaError as exc:
+            except LlamaCppError as exc:
                 outcome = GenerationRequestStatus.FAILED
                 error_code = "provider_error"
                 status = getattr(exc, "status", None)
@@ -1190,11 +1210,15 @@ class MultiPaperGenerationService(GenerationService):
                     "completion (output may have been truncated)",
                     retryable=True,
                 )
-        except OllamaUnavailable as exc:
+        except ContextBudgetExceeded as exc:
+            raise _StageFailure(
+                "CONTEXT_BUDGET_EXCEEDED", _bounded_message(exc), retryable=False
+            ) from exc
+        except LlamaCppUnavailable as exc:
             raise _StageFailure(
                 "provider_unavailable", _bounded_message(exc), retryable=True
             ) from exc
-        except OllamaError as exc:
+        except LlamaCppError as exc:
             status = getattr(exc, "status", None)
             raise _StageFailure(
                 "provider_error",

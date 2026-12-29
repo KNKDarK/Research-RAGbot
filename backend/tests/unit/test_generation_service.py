@@ -36,7 +36,7 @@ from ragbot.ingestion.import_service import DocumentImportService
 from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import IngestionWorker
 from ragbot.providers.base import GenerationChunk
-from ragbot.providers.ollama import OllamaError, OllamaUnavailable
+from ragbot.providers.llama_cpp import LlamaCppError, LlamaCppUnavailable
 from ragbot.retrieval.service import (
     RetrievalIndexUnavailable,
     RetrievalService,
@@ -322,7 +322,7 @@ def test_provider_failure_before_tokens_persists_failed_without_assistant(
     chat_id: str,
 ) -> None:
     _seeded_doc(tmp_path, database, settings, embedder, vector_index)
-    generator.script = [OllamaUnavailable("connection refused")]
+    generator.script = [LlamaCppUnavailable("connection refused")]
     prepared = service.prepare(
         chat_id=chat_id, query="zephyrquill", client_request_id="req-fail0"
     )
@@ -350,7 +350,7 @@ def test_provider_failure_mid_stream_persists_partial_as_failed(
     chat_id: str,
 ) -> None:
     _seeded_doc(tmp_path, database, settings, embedder, vector_index)
-    generator.script = ["partial answ", OllamaError("boom", status=500)]
+    generator.script = ["partial answ", LlamaCppError("boom", status=500)]
     prepared = service.prepare(
         chat_id=chat_id, query="zephyrquill", client_request_id="req-fail1"
     )
@@ -608,7 +608,9 @@ def test_missing_model_configuration_blocks_only_generation(
             "RAG_EMBED_MODEL": "fake-embed",
         }
     )
-    assert unconfigured.llm_model is None
+    # No embedded bundle in the temp app-data dir, and the provider
+    # reports no model identity: generation is blocked, search is not.
+    generator.model_id = None  # type: ignore[assignment]
     svc = GenerationService(database, unconfigured, retrieval, generator)
     with pytest.raises(GenerationNotConfigured):
         svc.prepare(chat_id=chat_id, query="zephyrquill", client_request_id="req-nocfg")
@@ -712,3 +714,84 @@ def test_startup_reconciliation_marks_running_interrupted(
 def test_cancel_unknown_request_raises_key_error(service: GenerationService) -> None:
     with pytest.raises(KeyError):
         service.request_cancel("no-such-request")
+
+
+class _AdmissionWatchingProvider(FakeGenerationProvider):
+    """Records coordinator admissions at provider-stream close time.
+
+    Acceptance (c): stream cleanup (provider finally) must finish
+    BEFORE the coordinator admission is released, so a profile
+    transition cannot pass the idle barrier while generation is
+    still closing.
+    """
+
+    def __init__(self, coordinator: object) -> None:
+        super().__init__(["alpha ", "beta"])
+        self._coordinator = coordinator
+        self.admissions_at_close: list[int] = []
+
+    def generate_stream(self, prompt: str):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        self.prompts.append(prompt)
+
+        def gen():  # type: ignore[no-untyped-def]
+            try:
+                yield GenerationChunk(text="alpha ")
+                yield GenerationChunk(text="beta")
+                yield GenerationChunk(text="", done=True, info={})
+            finally:
+                self.closed = True
+                self.admissions_at_close.append(
+                    self._coordinator.active_admissions  # type: ignore[attr-defined]
+                )
+
+        return gen()
+
+
+def test_stream_cleanup_precedes_admission_release_on_disconnect(
+    tmp_path: Path,
+    database: Database,
+    settings: Settings,
+    embedder: FakeEmbedder,
+    vector_index: FakeVectorIndex,
+    retrieval: RetrievalService,
+    chat_id: str,
+) -> None:
+    from ragbot.runtime.coordinator import RuntimeCoordinator
+    from ragbot.runtime.metrics import RuntimeMetrics
+    from ragbot.runtime.telemetry import SystemTelemetryCollector, TelemetryService
+
+    _seeded_doc(tmp_path, database, settings, embedder, vector_index)
+    coordinator = RuntimeCoordinator(
+        settings,
+        database,
+        metrics=RuntimeMetrics(),
+        telemetry=TelemetryService(SystemTelemetryCollector(), enabled=False),
+    )
+    provider = _AdmissionWatchingProvider(coordinator)
+    service = GenerationService(
+        database, settings, retrieval, provider, coordinator=coordinator
+    )
+    prepared = service.prepare(
+        chat_id=chat_id, query="zephyrquill", client_request_id="req-ordering"
+    )
+    assert isinstance(prepared, PreparedGeneration)
+    assert coordinator.active_admissions == 1
+
+    events = service.stream(prepared)
+    # Consume until the provider stream is open (first token), then
+    # simulate client disconnect: close() raises GeneratorExit at
+    # the service yield point and runs its finally block.
+    saw_token = False
+    for event in events:
+        if getattr(event, "text", "") == "alpha ":
+            saw_token = True
+            break
+    assert saw_token
+    events.close()
+
+    assert provider.closed is True
+    # Admission still held while the provider stream finalized...
+    assert provider.admissions_at_close == [1]
+    # ...and released only afterwards.
+    assert coordinator.active_admissions == 0

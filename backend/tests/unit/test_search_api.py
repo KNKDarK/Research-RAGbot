@@ -164,13 +164,10 @@ def test_search_config_conflict_is_rebuild_required(
     seeded, settings: Settings, embedder: FakeEmbedder, vector_index: FakeVectorIndex
 ) -> None:  # type: ignore[no-untyped-def]
     app, client, database, _doc_id = seeded
-    other = Settings.from_env(
-        {
-            "RAG_APP_DATA_DIR": str(settings.app_data_dir),
-            "RAG_EMBED_MODEL": "different-model",
-        }
+    other_embedder = FakeEmbedder(dimension=embedder.dimension, model="different-model")
+    app.state.retrieval_service = _service(
+        settings, database, other_embedder, vector_index
     )
-    app.state.retrieval_service = _service(other, database, embedder, vector_index)
     response = client.post("/api/v1/search", json={"query": "zephyrquill"})
     assert response.status_code == 409
     error = response.json()["error"]

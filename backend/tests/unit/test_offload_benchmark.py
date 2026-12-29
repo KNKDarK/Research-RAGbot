@@ -21,7 +21,7 @@ import pytest
 from ragbot import offload_admin
 from ragbot.config import Settings
 from ragbot.providers.base import GenerationChunk
-from ragbot.providers.ollama import OllamaError
+from ragbot.providers.llama_cpp import LlamaCppError
 from ragbot.runtime.benchmark import (
     FIXED_BENCHMARK_PROMPT,
     BenchmarkEngine,
@@ -69,7 +69,7 @@ class FakeAdapter:
         self._texts = texts
         self._info = INFO_NS if info is None else info
         self._fail_on_call = fail_on_call
-        self._fail_exc = fail_exc or OllamaError("provider exploded")
+        self._fail_exc = fail_exc or LlamaCppError("provider exploded")
         self.fail_apply = fail_apply
         self.fail_apply_once_for = fail_apply_once_for
         self._apply_block = apply_block
@@ -280,7 +280,7 @@ def test_engine_failure_bounded_and_preserves_state(
     profile = _seed_profile(repo, settings)
     repo.update_state(profile.id, "verified")  # a previously working profile
     adapter = FakeAdapter(
-        production=True, fail_on_call=2, fail_exc=OllamaError("CUDA out of memory")
+        production=True, fail_on_call=2, fail_exc=LlamaCppError("CUDA out of memory")
     )
     engine = BenchmarkEngine(
         adapter, repo, settings, record_verification=True, clock=_clock()

@@ -1,11 +1,12 @@
 """Live generation integration tests (marker: ``integration``).
 
-Run explicitly (``pytest -m integration``) on a machine with local
-Ollama (and, for the end-to-end test, Qdrant) already running. The
-configured generation model must already be installed — these tests
-never pull or download anything — and Qdrant resources are uniquely
-named and cleaned up. Skips are NOT verification: only a passing run
-against the real services counts.
+Run explicitly (``pytest -m integration``) on a machine with a
+verified embedded bundle supplied via ``RAG_RUNTIME_BUNDLE_DIR``
+(and, for the end-to-end test, Qdrant) already available. These
+tests never download or pull anything — absent artifacts skip with
+``MODEL_ARTIFACT_BLOCKED`` / ``EMBEDDING_ARTIFACT_BLOCKED`` (a skip
+is NOT verification). Qdrant resources are uniquely named and
+cleaned up.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from ragbot.generation.service import GenerationService
 from ragbot.ingestion.import_service import DocumentImportService
 from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import IngestionWorker
-from ragbot.providers.ollama import OllamaClient
+from ragbot.providers.llama_cpp import LlamaCppGenerationProvider
 from ragbot.providers.qdrant import QdrantVectorIndex
 from ragbot.retrieval.service import RetrievalService
 from ragbot.storage.catalog import IndexManifestRepository
@@ -31,37 +32,34 @@ from ragbot.storage.database import Database
 from ragbot.storage.documents import DocumentRepository
 from ragbot.storage.files import ContentAddressedFileStore
 from ragbot.storage.states import DocumentStatus
+from tests.integration.embedded_live import (
+    build_live_generation,
+    require_embedding_bundle,
+)
 
 pytestmark = pytest.mark.integration
 
 
-def _require_generation(settings: Settings) -> OllamaClient:
-    model = (settings.llm_model or "").strip()
-    if not model:
-        pytest.skip("RAG_LLM_MODEL is not configured in this environment")
-    client = OllamaClient(settings, timeout=settings.generation_timeout_seconds)
-    if not client.is_available():
-        pytest.skip("local Ollama server is not reachable")
-    if not client.is_model_available(model):
-        pytest.skip(
-            f"generation model {model!r} not installed locally; "
-            "not pulling it (run `ollama pull` yourself to enable this test)"
-        )
-    return client
+def _require_generation(settings: Settings) -> LlamaCppGenerationProvider:
+    _supervisor, provider, _adapter = build_live_generation(settings)
+    return provider
 
 
-def test_real_ollama_streaming_with_exact_configured_model() -> None:
+def test_real_embedded_streaming_with_exact_configured_model() -> None:
     settings = Settings.from_env()
     client = _require_generation(settings)
-    pieces: list[str] = []
-    saw_done = False
-    for chunk in client.generate_stream(
-        "Reply with exactly one short sentence stating that the test passed."
-    ):
-        pieces.append(chunk.text)
-        saw_done = saw_done or chunk.done
-    assert saw_done
-    assert "".join(pieces).strip()
+    try:
+        pieces: list[str] = []
+        saw_done = False
+        for chunk in client.generate_stream(
+            "Reply with exactly one short sentence stating that the test passed."
+        ):
+            pieces.append(chunk.text)
+            saw_done = saw_done or chunk.done
+        assert saw_done
+        assert "".join(pieces).strip()
+    finally:
+        client.supervisor.stop()
 
 
 def test_real_end_to_end_generation_isolated(tmp_path: Path) -> None:
@@ -74,12 +72,7 @@ def test_real_end_to_end_generation_isolated(tmp_path: Path) -> None:
         }
     )
     generator_client = _require_generation(settings)
-    embedder_client = OllamaClient(settings, timeout=settings.embedding_timeout_seconds)
-    if not embedder_client.is_model_available(settings.embed_model):
-        pytest.skip(
-            f"embedding model {settings.embed_model!r} not installed locally; "
-            "not pulling it"
-        )
+    embedder_client = require_embedding_bundle(settings)
     qdrant = QdrantVectorIndex(settings, timeout=settings.qdrant_timeout_seconds)
     if not qdrant.is_available():
         pytest.skip("local Qdrant server is not reachable")
@@ -128,8 +121,9 @@ def test_real_end_to_end_generation_isolated(tmp_path: Path) -> None:
         messages = ChatRepository(database).list_messages(chat.id)
         assert [m.role for m in messages] == ["user", "assistant"]
         assert messages[1].status == "completed"
-        assert messages[1].model == (settings.llm_model or "").strip()
+        assert messages[1].model == generator_client.model_id
     finally:
+        generator_client.supervisor.stop()
         if active_collection is not None:
             with contextlib.suppress(Exception):
                 qdrant.delete_collection(active_collection)

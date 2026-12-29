@@ -11,8 +11,8 @@ and are never silently carried over.
 
 Requested ≠ observed: ``options`` are what was *requested*;
 ``observed_placement`` is recorded separately and stays ``None``
-(unknown) unless a benchmark genuinely observed something. For the
-Ollama adapter it always stays unknown.
+(unknown) unless a benchmark genuinely observed something. For
+historical Ollama profiles it always stays unknown.
 """
 
 from __future__ import annotations
@@ -159,24 +159,24 @@ def profile_id_for(
     return f"profile-{digest[:16]}"
 
 
-def build_provider_default_spec(
+def build_embedded_default_spec(
     adapter: InferenceProviderAdapter,
     settings: Settings,
     fingerprint: str,
     *,
     runtime_version: str | None,
 ) -> ProfileSpec:
-    """The ``provider_default`` profile for the current configuration.
+    """The default embedded CPU profile for the current configuration.
 
-    Options are empty (settings-derived at request time); layer
-    fields come only from reliable adapter metadata (``None`` for
-    Ollama) — never assumed.
+    Kind ``cpu_requested`` with requested GPU layers 0; options are
+    empty (settings-derived at request time); layer fields come only
+    from reliable adapter metadata (``None``) — never assumed.
     """
     model = adapter.configured_model()
     if model is None:
         raise ValueError(
-            "generation model is not configured: set RAG_LLM_MODEL to the "
-            "exact model tag reported by `ollama list`"
+            "generation model artifact is not configured: supply a "
+            "verified embedded bundle (MODEL_ARTIFACT_BLOCKED)"
         )
     options: dict[str, Any] = {}
     total_layers = adapter.reliable_layer_count(model)
@@ -184,27 +184,31 @@ def build_provider_default_spec(
         provider=adapter.provider_id,
         model=model,
         runtime_version=runtime_version,
-        kind="provider_default",
+        kind="cpu_requested",
         options=options,
         num_ctx=settings.num_ctx,
         num_predict=settings.num_predict,
         total_layers=total_layers,
-        requested_gpu_layers=None,
+        requested_gpu_layers=0,
         fingerprint=fingerprint,
     )
     return ProfileSpec(
         profile_id=profile_id,
         provider=adapter.provider_id,
         model=model,
-        kind="provider_default",
+        kind="cpu_requested",
         options=options,
         num_ctx=settings.num_ctx,
         num_predict=settings.num_predict,
         total_layers=total_layers,
-        requested_gpu_layers=None,
+        requested_gpu_layers=0,
         hardware_fingerprint=fingerprint,
         runtime_version=runtime_version,
     )
+
+
+# Backwards-compatible name for earlier internal callers.
+build_provider_default_spec = build_embedded_default_spec
 
 
 def is_compatible(

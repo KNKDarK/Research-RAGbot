@@ -15,7 +15,7 @@ from ragbot.ingestion.indexing import (
 )
 from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import IngestionWorker
-from ragbot.providers.ollama import OllamaUnavailable
+from ragbot.providers.embedding import EmbeddingRuntimeUnavailable
 from ragbot.storage.catalog import IndexManifestRepository
 from ragbot.storage.database import Database
 from ragbot.storage.documents import DocumentRepository
@@ -173,7 +173,7 @@ def test_rebuild_failure_preserves_previous_active_index(tmp_path: Path) -> None
     settings_b = _settings(tmp_path, RAG_EMBED_MODEL="model-b")
     embedder_b = FakeEmbedder(dimension=4, model="model-b")
     # Probe (call 1) succeeds; the first real embed batch fails.
-    embedder_b.fail_on_calls[2] = OllamaUnavailable("embedder died mid-build")
+    embedder_b.fail_on_calls[2] = EmbeddingRuntimeUnavailable("embedder died mid-build")
     service_b = _make_service(database, settings_b, embedder_b, vector_index)
     with pytest.raises(Exception, match="embedding failed"):
         service_b.rebuild_index()
@@ -207,7 +207,7 @@ def test_failed_build_can_be_resumed_by_rerunning_rebuild(tmp_path: Path) -> Non
     )
     settings_b = _settings(tmp_path, RAG_EMBED_MODEL="model-b")
     embedder_b = FakeEmbedder(dimension=4, model="model-b")
-    embedder_b.fail_on_calls[2] = OllamaUnavailable("down")
+    embedder_b.fail_on_calls[2] = EmbeddingRuntimeUnavailable("down")
     service_b = _make_service(database, settings_b, embedder_b, vector_index)
     with pytest.raises(Exception, match="embedding failed"):
         service_b.rebuild_index()

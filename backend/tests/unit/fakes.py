@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ragbot.providers.base import GenerationChunk
-from ragbot.providers.ollama import OllamaUnavailable
+from ragbot.providers.embedding import EmbeddingRuntimeUnavailable
 from ragbot.providers.qdrant import (
     CollectionInfo,
     QdrantError,
@@ -57,6 +57,10 @@ class FakeEmbedder:
         self.dimension_schedule: list[int] = []
         self.nan_marker: str | None = None
 
+    @property
+    def model_id(self) -> str:
+        return self.model
+
     def is_available(self) -> bool:
         return self.available
 
@@ -65,7 +69,7 @@ class FakeEmbedder:
     ) -> list[list[float]]:
         self.calls.append(list(texts))
         if not self.available:
-            raise OllamaUnavailable("fake embedder is unavailable")
+            raise EmbeddingRuntimeUnavailable("fake embedder is unavailable")
         call_number = len(self.calls)
         failure = self.fail_on_calls.get(call_number)
         if failure is not None:
@@ -83,8 +87,8 @@ class FakeEmbedder:
             vectors.append(vector)
         return vectors
 
-    def unavailable(self) -> OllamaUnavailable:
-        return OllamaUnavailable("fake embedder is down")
+    def unavailable(self) -> EmbeddingRuntimeUnavailable:
+        return EmbeddingRuntimeUnavailable("fake embedder is down")
 
 
 class FakeVectorIndex:
@@ -330,6 +334,7 @@ class FakeGenerationProvider:
         self.prompts: list[str] = []
         self.calls = 0
         self.closed = False
+        self.model_id = "fake-qwen:2b"
         self.gate = None  # threading.Event | None, set by tests
 
     def generate(self, prompt: str) -> str:

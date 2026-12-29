@@ -6,8 +6,8 @@ The lifespan is the only place that initializes resources: it creates
 the application-data directories, opens SQLite, and applies migrations
 before serving, and releases them on shutdown. Importing this module
 (with its module-level ``app`` for ``uvicorn ragbot.main:app``) performs
-no filesystem or network I/O, so the backend starts with no Ollama,
-Qdrant, or GPU present — readiness reports exactly that.
+no filesystem or network I/O, so the backend starts with no model
+bundle, Qdrant, or GPU present — readiness reports exactly that.
 """
 
 from __future__ import annotations
@@ -40,7 +40,8 @@ from ragbot.api.search import router as search_router
 from ragbot.config import Settings
 from ragbot.generation.multi_paper import MultiPaperGenerationService
 from ragbot.generation.service import GenerationService
-from ragbot.providers.ollama import OllamaClient
+from ragbot.providers.embedding import build_embedding_provider
+from ragbot.providers.llama_cpp import LlamaCppGenerationProvider
 from ragbot.providers.qdrant import QdrantVectorIndex
 from ragbot.providers.reranking import LocalCrossEncoderReranker
 from ragbot.reasoning.evidence import (
@@ -48,9 +49,15 @@ from ragbot.reasoning.evidence import (
     MultiPaperEvidenceService,
 )
 from ragbot.retrieval.service import RetrievalService
-from ragbot.runtime.capabilities import OllamaAdapter
+from ragbot.runtime.bundle import validate_bundle
+from ragbot.runtime.capabilities import LlamaCppAdapter
 from ragbot.runtime.coordinator import RuntimeCoordinator
 from ragbot.runtime.metrics import RuntimeMetrics
+from ragbot.runtime.supervisor import (
+    LaunchOptions,
+    SidecarSupervisor,
+    detect_cpu_threads,
+)
 from ragbot.runtime.telemetry import (
     NvidiaSmiGpuCollector,
     SystemTelemetryCollector,
@@ -122,25 +129,80 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     generation_slots = threading.BoundedSemaphore(settings.generation_slots)
     cancel_events: dict[str, threading.Event] = {}
     cancel_lock = threading.Lock()
-    # Phase 7B: one generation client shared by the adapter and both
-    # generation services, so profile application (allowlisted
-    # per-request options) takes effect at request boundaries only.
-    generation_client = OllamaClient(
-        settings, timeout=settings.generation_timeout_seconds
+    # Embedded runtime: validate the app-managed bundle once, then
+    # create the single sidecar supervisor + shared generation and
+    # embedding providers used by every generation path and by
+    # retrieval/indexing. Validation is read-only hashing; nothing
+    # launches until start_background()/first request, and nothing
+    # can fall back to an external model service.
+    bundle_root = settings.resolved_runtime_bundle_dir
+    bundle_validation = validate_bundle(bundle_root)
+    manifest = bundle_validation.manifest
+    cpu_threads, _cpu_source = detect_cpu_threads(settings.cpu_threads)
+    launch_options = LaunchOptions(
+        context_tokens=settings.num_ctx,
+        batch_size=settings.llama_batch_size,
+        micro_batch_size=settings.llama_micro_batch_size,
+        mmap_enabled=settings.llama_mmap_enabled,
+        requested_gpu_layers=0,
+        cpu_threads=cpu_threads,
     )
-    inspection_client = OllamaClient(settings, timeout=5.0)
-    adapter = OllamaAdapter(generation_client, settings, probe_client=inspection_client)
+    coordinator_ref: dict[str, RuntimeCoordinator] = {}
+
+    def _unload_guard() -> bool:
+        coordinator = coordinator_ref.get("coordinator")
+        return coordinator is None or not coordinator.is_transitioning
+
+    supervisor = SidecarSupervisor(
+        executable=(
+            bundle_root / manifest.generation_runtime.executable_filename
+            if manifest is not None
+            else bundle_root / "llama-server"
+        ),
+        model_path=(
+            bundle_root / manifest.generation_model.filename
+            if manifest is not None
+            else bundle_root / "model.gguf"
+        ),
+        model_id=manifest.generation_model.model_id if manifest is not None else None,
+        launch_options=launch_options,
+        artifact_ok=bundle_validation.generation_ok,
+        artifact_reasons=bundle_validation.generation.reasons,
+        idle_unload_seconds=settings.llama_idle_unload_seconds,
+        startup_timeout_seconds=settings.llama_startup_timeout_seconds,
+        shutdown_timeout_seconds=settings.llama_shutdown_timeout_seconds,
+        max_restart_attempts=settings.llama_max_restart_attempts,
+        unload_guard=_unload_guard,
+    )
+    generation_provider = LlamaCppGenerationProvider(supervisor, settings)
+    adapter = LlamaCppAdapter(
+        generation_provider,
+        supervisor,
+        settings,
+        runtime_version=(
+            manifest.generation_runtime.version if manifest is not None else None
+        ),
+    )
+    embedding_provider = build_embedding_provider(
+        settings, validation=bundle_validation
+    )
     coordinator = RuntimeCoordinator(
         settings,
         database,
         metrics=metrics,
         telemetry=telemetry,
-        ollama_client=inspection_client,
+        supervisor=supervisor,
         slots=generation_slots,
         cancel_events=cancel_events,
         cancel_lock=cancel_lock,
         adapter=adapter,
     )
+    coordinator_ref["coordinator"] = coordinator
+    app.state.embedded_supervisor = supervisor
+    # Cached strict-validation result: health fallbacks consult this
+    # instead of re-reading (or hash-free probing) bundle artifacts.
+    app.state.embedded_bundle_validation = bundle_validation
+    app.state.embedding_provider = embedding_provider
     app.state.runtime_coordinator = coordinator
     app.state.runtime_metrics = metrics
     reranker = (
@@ -156,7 +218,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     retrieval_service = RetrievalService(
         database,
         settings,
-        OllamaClient(settings, timeout=settings.embedding_timeout_seconds),
+        embedding_provider,
         QdrantVectorIndex(settings, timeout=settings.qdrant_timeout_seconds),
         reranker=reranker,
         metrics=metrics,
@@ -174,7 +236,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         database,
         settings,
         retrieval_service,
-        generation_client,
+        generation_provider,
         slots=generation_slots,
         cancel_events=cancel_events,
         cancel_lock=cancel_lock,
@@ -186,7 +248,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         database,
         settings,
         retrieval_service,
-        generation_client,
+        generation_provider,
         app.state.multi_paper_evidence_service,
         slots=generation_slots,
         cancel_events=cancel_events,
@@ -199,9 +261,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # requests are interrupted (never completed) before serving.
     interrupted = generation_service.reconcile_interrupted()
     app.state.generation_service = generation_service
-    # Phase 7B: restore a persisted verified profile (options only —
-    # no model load, no inference, never an unverified profile).
+    # Phase 7B: restore a persisted verified profile (requested
+    # options only, never an unverified profile), then start the
+    # owned sidecar automatically when artifacts are valid. Model
+    # startup failure is degraded, never fatal to document access.
     coordinator.restore_at_startup()
+    if not bundle_validation.generation_ok:
+        logger.warning(
+            "embedded generation bundle blocked (%s): %s",
+            bundle_validation.generation.code,
+            "; ".join(bundle_validation.generation.reasons[:3]),
+        )
+    if not bundle_validation.embedding_ok:
+        logger.warning(
+            "embedded embedding bundle blocked (%s): %s",
+            bundle_validation.embedding.code,
+            "; ".join(bundle_validation.embedding.reasons[:3]),
+        )
+    supervisor.start_background()
     if interrupted:
         logger.warning(
             "startup reconciliation marked %d generation request(s) interrupted",
@@ -216,6 +293,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        supervisor.stop()
+        embedding_provider.close()
+        app.state.embedded_supervisor = None
+        app.state.embedded_bundle_validation = None
+        app.state.embedding_provider = None
         app.state.ready = False
         app.state.generation_service = None
         app.state.retrieval_service = None
@@ -246,6 +328,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.generation_service = None
     app.state.runtime_coordinator = None
     app.state.runtime_metrics = None
+    app.state.embedded_supervisor = None
+    app.state.embedded_bundle_validation = None
+    app.state.embedding_provider = None
     app.state.ready = False
 
     @app.middleware("http")

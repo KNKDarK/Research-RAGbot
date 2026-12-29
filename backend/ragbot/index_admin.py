@@ -15,8 +15,8 @@ workers reconcile interrupted activations at startup.
 
 Exit codes: 0 success; 1 operational failure (JSON error on stderr);
 2 usage/argument errors (argparse). Nothing here downloads models:
-activation/rebuild need Ollama serving the configured embedding model
-already (pull it yourself with ``ollama pull bge-m3`` if desired).
+activation/rebuild need the verified embedded embedding bundle already
+present (supply artifacts via ``RAG_RUNTIME_BUNDLE_DIR``).
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from typing import Any
 
 from ragbot.config import Settings
 from ragbot.ingestion.indexing import IndexingService
-from ragbot.providers.ollama import OllamaClient
+from ragbot.providers.embedding import build_embedding_provider
 from ragbot.providers.qdrant import QdrantVectorIndex
 from ragbot.storage.database import Database
 
@@ -42,7 +42,7 @@ def _build_service(settings: Settings) -> IndexingService:
         files_dir=settings.resolved_files_dir,
         runtime_dir=settings.resolved_runtime_dir,
     )
-    embedder = OllamaClient(settings, timeout=settings.embedding_timeout_seconds)
+    embedder = build_embedding_provider(settings)
     vector_index = QdrantVectorIndex(settings, timeout=settings.qdrant_timeout_seconds)
     return IndexingService(database, settings, embedder, vector_index)
 

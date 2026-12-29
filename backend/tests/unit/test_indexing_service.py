@@ -145,11 +145,8 @@ def test_fingerprint_stability_and_sensitivity(settings: Settings) -> None:
     assert index_version_for(base) != index_version_for(
         build_components(settings, dimension=8)
     )
-    other_model = Settings.from_env(
-        {"RAG_EMBED_MODEL": "other-model", "RAG_APP_DATA_DIR": "/tmp/x"}
-    )
     assert index_version_for(base) != index_version_for(
-        build_components(other_model, dimension=4)
+        build_components(settings, dimension=4, embedding_model="other-model")
     )
     other_chunks = Settings.from_env(
         {"RAG_CHILD_CHUNK_SIZE": "200", "RAG_APP_DATA_DIR": "/tmp/x"}

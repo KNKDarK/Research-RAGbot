@@ -28,9 +28,10 @@ import time
 from typing import Any
 
 from ragbot.config import Settings
-from ragbot.providers.ollama import OllamaClient
+from ragbot.providers.llama_cpp import LlamaCppGenerationProvider
 from ragbot.runtime.benchmark import BenchmarkEngine
-from ragbot.runtime.capabilities import InferenceProviderAdapter, OllamaAdapter
+from ragbot.runtime.bundle import validate_bundle
+from ragbot.runtime.capabilities import InferenceProviderAdapter, LlamaCppAdapter
 from ragbot.runtime.leases import InteractiveLeaseManager, LeaseBackgroundGate
 from ragbot.runtime.profiles import (
     ACTIVE_EXPERIMENTAL_KEY,
@@ -40,6 +41,11 @@ from ragbot.runtime.profiles import (
     build_provider_default_spec,
     fingerprint_from_snapshot,
     is_compatible,
+)
+from ragbot.runtime.supervisor import (
+    LaunchOptions,
+    SidecarSupervisor,
+    detect_cpu_threads,
 )
 from ragbot.runtime.telemetry import (
     NvidiaSmiGpuCollector,
@@ -64,10 +70,58 @@ def _error(message: str) -> int:
     return 1
 
 
-def _build_adapter(settings: Settings) -> OllamaAdapter:
-    client = OllamaClient(settings, timeout=settings.generation_timeout_seconds)
-    probe = OllamaClient(settings, timeout=5.0)
-    return OllamaAdapter(client, settings, probe_client=probe)
+def _build_runtime(settings: Settings) -> tuple[LlamaCppAdapter, SidecarSupervisor]:
+    """Validate the bundle once and assemble supervisor/provider/adapter.
+
+    Read-only commands never start the sidecar; benchmarking starts
+    it through the provider's activity lease and the CLI stops it on
+    exit. Nothing here downloads or polls an external service.
+    """
+    bundle_root = settings.resolved_runtime_bundle_dir
+    validation = validate_bundle(bundle_root)
+    manifest = validation.manifest
+    cpu_threads, _source = detect_cpu_threads(settings.cpu_threads)
+    supervisor = SidecarSupervisor(
+        executable=(
+            bundle_root / manifest.generation_runtime.executable_filename
+            if manifest is not None
+            else bundle_root / "llama-server"
+        ),
+        model_path=(
+            bundle_root / manifest.generation_model.filename
+            if manifest is not None
+            else bundle_root / "model.gguf"
+        ),
+        model_id=manifest.generation_model.model_id if manifest is not None else None,
+        launch_options=LaunchOptions(
+            context_tokens=settings.num_ctx,
+            batch_size=settings.llama_batch_size,
+            micro_batch_size=settings.llama_micro_batch_size,
+            mmap_enabled=settings.llama_mmap_enabled,
+            requested_gpu_layers=0,
+            cpu_threads=cpu_threads,
+        ),
+        artifact_ok=validation.generation_ok,
+        artifact_reasons=validation.generation.reasons,
+        idle_unload_seconds=settings.llama_idle_unload_seconds,
+        startup_timeout_seconds=settings.llama_startup_timeout_seconds,
+        shutdown_timeout_seconds=settings.llama_shutdown_timeout_seconds,
+        max_restart_attempts=settings.llama_max_restart_attempts,
+    )
+    provider = LlamaCppGenerationProvider(supervisor, settings)
+    adapter = LlamaCppAdapter(
+        provider,
+        supervisor,
+        settings,
+        runtime_version=(
+            manifest.generation_runtime.version if manifest is not None else None
+        ),
+    )
+    return adapter, supervisor
+
+
+def _build_adapter(settings: Settings) -> LlamaCppAdapter:
+    return _build_runtime(settings)[0]
 
 
 def _telemetry(settings: Settings) -> TelemetryService:
@@ -153,7 +207,13 @@ def _cmd_status(
             "desired_profile_id": kv.get(DESIRED_PROFILE_KEY),
             "desired_experimental": bool(kv.get(DESIRED_EXPERIMENTAL_KEY, False)),
             "last_benchmark": latest,
+            "embedded_runtime": (
+                adapter.supervisor.diagnostics()  # type: ignore[attr-defined]
+                if getattr(adapter, "supervisor", None) is not None
+                else None
+            ),
             "autonomous_controller": "not_implemented",
+            "autonomous_offload": "not_implemented",
         }
     )
     return 0
@@ -237,7 +297,10 @@ def _cmd_benchmark(
     # Never pull: require the exact configured model to be installed.
     model = adapter.configured_model()
     if model is None:
-        return _error("generation model is not configured (RAG_LLM_MODEL unset)")
+        return _error(
+            "generation model artifact blocked: MODEL_ARTIFACT_BLOCKED "
+            "(supply a verified embedded bundle)"
+        )
     catalog = adapter.model_catalog()
     if catalog is None:
         return _error(
@@ -438,8 +501,27 @@ def main(
         files_dir=resolved.resolved_files_dir,
         runtime_dir=resolved.resolved_runtime_dir,
     )
-    resolved_adapter = adapter if adapter is not None else _build_adapter(resolved)
+    supervisor: SidecarSupervisor | None = None
+    resolved_adapter: InferenceProviderAdapter
+    if adapter is None:
+        resolved_adapter, supervisor = _build_runtime(resolved)
+    else:
+        resolved_adapter = adapter
     repo = OffloadProfileRepository(database)
+    try:
+        return _dispatch(args, resolved, database, resolved_adapter, repo)
+    finally:
+        if supervisor is not None:
+            supervisor.stop()
+
+
+def _dispatch(
+    args: argparse.Namespace,
+    resolved: Settings,
+    database: Database,
+    resolved_adapter: InferenceProviderAdapter,
+    repo: OffloadProfileRepository,
+) -> int:
 
     if args.command == "capabilities":
         return _cmd_capabilities(resolved_adapter)

@@ -57,9 +57,14 @@ from ragbot.generation.citations import (
 )
 from ragbot.generation.prompt import INSUFFICIENT_EVIDENCE, build_prompt
 from ragbot.providers.base import GenerationChunk, GenerationProvider
-from ragbot.providers.ollama import OllamaError, OllamaUnavailable
+from ragbot.providers.llama_cpp import (
+    ContextBudgetExceeded,
+    LlamaCppError,
+    LlamaCppUnavailable,
+)
 from ragbot.retrieval.evidence import EvidenceItem
 from ragbot.retrieval.service import RetrievalResult, RetrievalService
+from ragbot.runtime.bundle import bundle_generation_identity
 from ragbot.runtime.leases import InteractiveLeaseHandle, InteractiveLeaseManager
 
 if TYPE_CHECKING:  # pragma: no cover - typing only (avoids import cycle)
@@ -102,6 +107,14 @@ logger = logging.getLogger("ragbot.generation")
 MAX_QUERY_CHARS = 4096
 _MAX_CLIENT_REQUEST_ID_CHARS = 128
 _MAX_INVALID_LABELS_IN_WARNING = 10
+
+
+def _configured_generation_model(generator: object, settings: Settings) -> str | None:
+    """Exact embedded generation model identity, or None when blocked."""
+    model = getattr(generator, "model_id", None)
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    return bundle_generation_identity(settings.resolved_runtime_bundle_dir)
 
 
 class GenerationError(RuntimeError):
@@ -366,11 +379,12 @@ class GenerationService:
             for document_id in document_ids:
                 if not isinstance(document_id, str) or not document_id.strip():
                     raise ValueError("document_ids entries must be non-empty strings")
-        model = (self._settings.llm_model or "").strip() or None
+        model = _configured_generation_model(self._generator, self._settings)
         if model is None:
             raise GenerationNotConfigured(
-                "generation model is not configured: set RAG_LLM_MODEL to the "
-                "exact model tag reported by `ollama list` (see .env.example)"
+                "generation model artifact blocked: MODEL_ARTIFACT_BLOCKED; "
+                "supply a verified embedded bundle via RAG_RUNTIME_BUNDLE_DIR "
+                "(see .env.example)"
             )
         if self._chats.get_chat(chat_id) is None:
             raise ChatNotFound(f"chat {chat_id!r} not found")
@@ -752,7 +766,7 @@ class GenerationService:
                         info = dict(chunk.info)
                         break
                 if not saw_done:
-                    raise OllamaError("generation stream ended before completion")
+                    raise LlamaCppError("generation stream ended before completion")
             except _CancelledSignal:
                 outcome = GenerationRequestStatus.CANCELLED
             except GeneratorExit:
@@ -766,12 +780,17 @@ class GenerationService:
                     resolution=None,
                 )
                 raise
-            except OllamaUnavailable as exc:
+            except ContextBudgetExceeded as exc:
+                outcome = GenerationRequestStatus.FAILED
+                error_code = "CONTEXT_BUDGET_EXCEEDED"
+                retryable = False
+                error_message = _bounded_message(exc)
+            except LlamaCppUnavailable as exc:
                 outcome = GenerationRequestStatus.FAILED
                 error_code = "provider_unavailable"
                 retryable = True
                 error_message = _bounded_message(exc)
-            except OllamaError as exc:
+            except LlamaCppError as exc:
                 outcome = GenerationRequestStatus.FAILED
                 error_code = "provider_error"
                 status = getattr(exc, "status", None)
@@ -841,14 +860,19 @@ class GenerationService:
                     request_id=request.id,
                 )
         finally:
-            if prepared.lease is not None:
-                prepared.lease.release()
-            if prepared.admission_token is not None:
-                prepared.admission_token.release()
+            # Stream cleanup FIRST: closing the provider stream runs
+            # its finally (response close, then supervisor activity
+            # lease release). Releasing the admission/runtime leases
+            # before that would let a profile transition pass the
+            # idle barrier while generation is still finishing.
             if provider_stream is not None:
                 close = getattr(provider_stream, "close", None)
                 if callable(close):
                     close()
+            if prepared.lease is not None:
+                prepared.lease.release()
+            if prepared.admission_token is not None:
+                prepared.admission_token.release()
             self._unregister(request.id)
             if not slot_released:
                 self._slots.release()

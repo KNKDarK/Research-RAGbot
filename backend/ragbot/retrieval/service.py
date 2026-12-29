@@ -27,7 +27,7 @@ Flow per search:
 6. Build bounded evidence (see :mod:`ragbot.retrieval.evidence`).
 
 Retrieval is read-only: it never activates, reconciles, indexes, or
-modifies manifests/vectors, and never needs ``RAG_LLM_MODEL``.
+modifies manifests/vectors, and never needs a generation bundle.
 """
 
 from __future__ import annotations
@@ -44,12 +44,11 @@ from ragbot.documents import DocumentOrigin
 from ragbot.ingestion.chunking import WordTokenTokenizer
 from ragbot.ingestion.indexing import build_components
 from ragbot.providers.base import EmbeddingProvider, RerankerProvider
-from ragbot.providers.ollama import EMBED_INPUT_SERIALIZATION, EMBED_NORMALIZATION
-from ragbot.providers.ollama import (
-    OllamaError as OllamaProviderError,
-)
-from ragbot.providers.ollama import (
-    OllamaUnavailable as OllamaProviderUnavailable,
+from ragbot.providers.embedding import (
+    EMBED_INPUT_SERIALIZATION,
+    EMBED_NORMALIZATION,
+    EmbeddingProviderError,
+    EmbeddingRuntimeUnavailable,
 )
 from ragbot.providers.qdrant import (
     QdrantError,
@@ -164,7 +163,7 @@ def _bounded_error(exc: BaseException) -> str:
 def _is_transient(exc: BaseException) -> bool:
     if isinstance(
         exc,
-        (OllamaProviderUnavailable, QdrantUnavailable, TimeoutError, ConnectionError),
+        (EmbeddingRuntimeUnavailable, QdrantUnavailable, TimeoutError, ConnectionError),
     ):
         return True
     status = getattr(exc, "status", None)
@@ -451,7 +450,11 @@ class RetrievalService:
         now = build_components(
             self._settings,
             dimension=None,
-            embedding_provider=str(getattr(self._embedder, "provider_name", "ollama")),
+            embedding_provider=str(
+                getattr(self._embedder, "provider_name", "embedded_local")
+            ),
+            embedding_model=getattr(self._embedder, "model_id", None)
+            or getattr(self._embedder, "model", None),
             input_serialization=str(
                 getattr(
                     self._embedder, "input_serialization", EMBED_INPUT_SERIALIZATION
@@ -459,6 +462,9 @@ class RetrievalService:
             ),
             normalization=str(
                 getattr(self._embedder, "normalization", EMBED_NORMALIZATION)
+            ),
+            embedding_extra=dict(
+                getattr(self._embedder, "fingerprint_extra", {}) or {}
             ),
         ).to_dict(include_dimension=False)
         stored_sans_dim = {
@@ -469,7 +475,7 @@ class RetrievalService:
                 f"configured embedding/index behaviour conflicts with the active "
                 f"index {active.index_version!r} (active model="
                 f"{active.embedding_model!r}, configured model="
-                f"{self._settings.embed_model!r}); run an explicit rebuild "
+                f"{now.get('embedding_model')!r}); run an explicit rebuild "
                 "(python -m ragbot.index_admin rebuild) before searching"
             )
 
@@ -488,7 +494,7 @@ class RetrievalService:
         try:
             try:
                 qdrant_up = self._vector_index.is_available()
-            except (OllamaProviderError, QdrantError) as exc:
+            except (EmbeddingProviderError, QdrantError) as exc:
                 if _is_transient(exc):
                     return {}, _bounded_error(exc)
                 raise
@@ -498,7 +504,7 @@ class RetrievalService:
                 target = self._vector_index.alias_target(
                     self._settings.qdrant_collection_alias
                 )
-            except (OllamaProviderError, QdrantError) as exc:
+            except (EmbeddingProviderError, QdrantError) as exc:
                 if _is_transient(exc):
                     return {}, _bounded_error(exc)
                 return {}, _bounded_error(exc)
@@ -521,7 +527,7 @@ class RetrievalService:
             raise
         except IndexError as exc:  # defensive: provider returned nothing usable
             return {}, _bounded_error(exc)
-        except (OllamaProviderError, QdrantError, ValueError) as exc:
+        except (EmbeddingProviderError, QdrantError, ValueError) as exc:
             return {}, _bounded_error(exc)
         ranked: dict[str, tuple[int, float]] = {}
         for rank, hit in enumerate(hits, start=1):

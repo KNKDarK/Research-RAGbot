@@ -1,20 +1,12 @@
-"""Provider capability contract + Ollama adapter (Phase 7B).
+"""Provider capability contract + embedded llama.cpp adapter.
 
 The contract distinguishes *requested* configuration from *observed*
-placement. Conservative defaults everywhere: capabilities are
-``unknown``/provider-managed unless the actual adapter verifies
-support. GPU detection (Phase 7A telemetry) is never consulted here
-and never implies offload control; ``/api/ps`` / ``size_vram`` are
-never interpreted as a layer count or CPU/GPU split.
-
-Ollama reality (documented, enforced by tests): placement is
-provider-managed. Deterministic arbitrary layer counts are **not**
-supported safely — there is no reliably observable layer placement
-and no trustworthy total-layer metadata — so
-``explicit_layer_control="unsupported"`` and no ``num_gpu``-style
-option is ever sent. The only profiles the Ollama adapter can
-honestly apply are ``provider_default`` (settings-derived,
-allowlisted generation options applied per request).
+placement. The embedded adapter launches its own ``llama-server``
+sidecar, so GPU layers are genuinely *requestable* at launch
+(``--n-gpu-layers``), but observed placement stays unknown and no
+setting is ever advertised as verified acceleration. The default
+CPU profile requests 0 GPU layers. Profile transitions restart the
+owned sidecar at the idle/admission barrier — never mid-request.
 """
 
 from __future__ import annotations
@@ -26,12 +18,13 @@ from typing import Any, Protocol, runtime_checkable
 
 from ragbot.config import Settings
 from ragbot.providers.base import GenerationChunk
-from ragbot.providers.ollama import OllamaClient, OllamaError
+from ragbot.providers.llama_cpp import LlamaCppGenerationProvider
+from ragbot.runtime.supervisor import SidecarSupervisor
 from ragbot.storage.records import OffloadProfileRecord
 
 __all__ = [
     "InferenceProviderAdapter",
-    "OllamaAdapter",
+    "LlamaCppAdapter",
     "ProviderCapabilities",
     "UnsupportedProfileError",
 ]
@@ -128,73 +121,82 @@ class InferenceProviderAdapter(Protocol):
     def generate_stream(self, prompt: str) -> Iterator[GenerationChunk]: ...
 
 
-class OllamaAdapter:
-    """Phase 7B adapter over the existing :class:`OllamaClient`.
+class LlamaCppAdapter:
+    """Phase 7B/embedded adapter over the app-owned llama.cpp sidecar.
 
-    Supports exactly one profile kind honestly: ``provider_default``.
-    CPU-requested and explicit-layer profiles are rejected with an
-    actionable unsupported error (never silently mapped to default),
-    and no layer option is ever sent to Ollama.
+    Honestly representable kinds: ``provider_default`` (settings-derived
+    options), ``cpu_requested`` (explicit CPU profile, GPU layers 0),
+    and ``explicit_gpu_layers`` (operator-requested layer count applied
+    by a sidecar restart at the idle barrier). ``provider_managed_gpu``
+    is rejected — placement here is requested, never provider-managed
+    or silently remapped. Observed placement remains unknown.
     """
 
-    provider_id = "ollama"
+    provider_id = "embedded_llamacpp"
     production = True
+
+    _SUPPORTED_KINDS = frozenset(
+        {"provider_default", "cpu_requested", "explicit_gpu_layers"}
+    )
 
     def __init__(
         self,
-        client: OllamaClient,
+        provider: LlamaCppGenerationProvider,
+        supervisor: SidecarSupervisor,
         settings: Settings,
         *,
-        probe_client: OllamaClient | None = None,
+        runtime_version: str | None = None,
     ) -> None:
-        self._client = client
+        self._provider = provider
+        self._supervisor = supervisor
         self._settings = settings
-        # Short-timeout client for catalog/version probes so a hung
-        # server can never stall startup or CLI inspection for the
-        # full generation timeout.
-        self._probe_client = probe_client or client
+        self._runtime_version = runtime_version
 
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
             provider=self.provider_id,
-            placement_management="provider_managed",
+            placement_management="explicit",
             explicit_generation_options=True,
-            gpu_layer_request=False,
-            explicit_layer_control="unsupported",
+            gpu_layer_request=True,
+            explicit_layer_control="supported",
             placement_inspection=False,
-            apply_boundary="request",
-            model_reload=False,
+            apply_boundary="restart",
+            model_reload=True,
             model_catalog=True,
             layer_count_metadata=False,
-            allowlisted_options=("num_ctx", "num_predict", "temperature"),
+            allowlisted_options=(
+                "num_ctx",
+                "num_predict",
+                "temperature",
+                "batch_size",
+                "micro_batch_size",
+                "n_gpu_layers",
+                "mmap",
+            ),
             detail=(
-                "Ollama manages model placement internally; deterministic "
-                "layer counts are not supported or verifiable. Profile "
-                "options are allowlisted generation options reported as "
-                "requested configuration only, never observed placement."
+                "App-owned llama-server sidecar: GPU layers are requested "
+                "at launch (default CPU profile requests 0) and applied "
+                "by restart at the idle barrier. Requested settings are "
+                "never reported as observed placement, and no numeric "
+                "GPU-layer setting is advertised as verified acceleration."
             ),
         )
 
     def configured_model(self) -> str | None:
-        model = (self._settings.llm_model or "").strip()
-        return model or None
+        return self._supervisor.model_id
 
     def model_catalog(self) -> list[str] | None:
-        try:
-            return self._probe_client.list_models()
-        except OllamaError:
-            logger.info("ollama model catalog unavailable for inspection")
+        model = self._supervisor.model_id
+        if model is None or not self._supervisor.artifact_ok:
             return None
+        return [model]
 
     def runtime_version(self) -> str | None:
-        try:
-            return self._probe_client.version()
-        except OllamaError:
-            return None
+        return self._runtime_version
 
     def reliable_layer_count(self, model: str) -> int | None:
-        # Ollama's API does not expose a trustworthy total layer
-        # count for our purposes; never guess (e.g. from size).
+        # No trustworthy total-layer metadata is claimed, even though
+        # the GGUF header could be parsed; never guess from size.
         return None
 
     def apply_profile(self, profile: OffloadProfileRecord) -> dict[str, Any]:
@@ -203,29 +205,52 @@ class OllamaAdapter:
                 f"profile provider {profile.provider!r} does not match "
                 f"adapter {self.provider_id!r}"
             )
-        if profile.kind != "provider_default":
+        if profile.kind not in self._SUPPORTED_KINDS:
             raise UnsupportedProfileError(
                 f"profile kind {profile.kind!r} is unsupported for provider "
-                f"'ollama': explicit layer control is unsupported and CPU "
-                f"placement cannot be requested or verified through this "
-                f"adapter; use a provider_default profile"
+                f"'embedded_llamacpp': placement is explicitly requested, "
+                f"never provider-managed; use a cpu_requested or "
+                f"explicit_gpu_layers profile"
             )
         for key in profile.options:
-            if key not in OllamaClient.PROFILE_OPTION_KEYS:
+            if key not in LlamaCppGenerationProvider.PROFILE_OPTION_KEYS:
                 raise UnsupportedProfileError(
-                    f"profile option {key!r} is not allowlisted for provider 'ollama'"
+                    f"profile option {key!r} is not allowlisted for provider "
+                    f"'embedded_llamacpp'"
+                )
+        if profile.kind == "cpu_requested":
+            gpu_layers = profile.options.get("n_gpu_layers", 0)
+            if gpu_layers != 0:
+                raise UnsupportedProfileError(
+                    "cpu_requested profiles must request 0 GPU layers; "
+                    "use explicit_gpu_layers for a nonzero request"
                 )
         try:
-            return self._client.set_profile_options(profile.options)
+            effective = self._provider.set_profile_options(profile.options)
         except (TypeError, ValueError) as exc:
             raise UnsupportedProfileError(str(exc)) from exc
+        desired = self._provider.desired_launch_options()
+        if self._supervisor.launch_options != desired:
+            # Idle-barrier restart (coordinator guarantees no active
+            # generation); raises SupervisorError on failure, which the
+            # coordinator treats as a failed transition with rollback.
+            self._supervisor.restart_with_options(desired)
+        return effective
 
     def reset_profile_options(self) -> dict[str, Any]:
-        return self._client.set_profile_options({})
+        effective = self._provider.set_profile_options({})
+        desired = self._provider.desired_launch_options()
+        if self._supervisor.launch_options != desired:
+            self._supervisor.restart_with_options(desired)
+        return effective
 
     def generate_stream(self, prompt: str) -> Iterator[GenerationChunk]:
-        return self._client.generate_stream(prompt)
+        return self._provider.generate_stream(prompt)
 
     @property
-    def client(self) -> OllamaClient:
-        return self._client
+    def provider(self) -> LlamaCppGenerationProvider:
+        return self._provider
+
+    @property
+    def supervisor(self) -> SidecarSupervisor:
+        return self._supervisor
