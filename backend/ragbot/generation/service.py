@@ -860,14 +860,19 @@ class GenerationService:
                     request_id=request.id,
                 )
         finally:
-            if prepared.lease is not None:
-                prepared.lease.release()
-            if prepared.admission_token is not None:
-                prepared.admission_token.release()
+            # Stream cleanup FIRST: closing the provider stream runs
+            # its finally (response close, then supervisor activity
+            # lease release). Releasing the admission/runtime leases
+            # before that would let a profile transition pass the
+            # idle barrier while generation is still finishing.
             if provider_stream is not None:
                 close = getattr(provider_stream, "close", None)
                 if callable(close):
                     close()
+            if prepared.lease is not None:
+                prepared.lease.release()
+            if prepared.admission_token is not None:
+                prepared.admission_token.release()
             self._unregister(request.id)
             if not slot_released:
                 self._slots.release()

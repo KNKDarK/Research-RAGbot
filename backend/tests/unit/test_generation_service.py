@@ -714,3 +714,84 @@ def test_startup_reconciliation_marks_running_interrupted(
 def test_cancel_unknown_request_raises_key_error(service: GenerationService) -> None:
     with pytest.raises(KeyError):
         service.request_cancel("no-such-request")
+
+
+class _AdmissionWatchingProvider(FakeGenerationProvider):
+    """Records coordinator admissions at provider-stream close time.
+
+    Acceptance (c): stream cleanup (provider finally) must finish
+    BEFORE the coordinator admission is released, so a profile
+    transition cannot pass the idle barrier while generation is
+    still closing.
+    """
+
+    def __init__(self, coordinator: object) -> None:
+        super().__init__(["alpha ", "beta"])
+        self._coordinator = coordinator
+        self.admissions_at_close: list[int] = []
+
+    def generate_stream(self, prompt: str):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        self.prompts.append(prompt)
+
+        def gen():  # type: ignore[no-untyped-def]
+            try:
+                yield GenerationChunk(text="alpha ")
+                yield GenerationChunk(text="beta")
+                yield GenerationChunk(text="", done=True, info={})
+            finally:
+                self.closed = True
+                self.admissions_at_close.append(
+                    self._coordinator.active_admissions  # type: ignore[attr-defined]
+                )
+
+        return gen()
+
+
+def test_stream_cleanup_precedes_admission_release_on_disconnect(
+    tmp_path: Path,
+    database: Database,
+    settings: Settings,
+    embedder: FakeEmbedder,
+    vector_index: FakeVectorIndex,
+    retrieval: RetrievalService,
+    chat_id: str,
+) -> None:
+    from ragbot.runtime.coordinator import RuntimeCoordinator
+    from ragbot.runtime.metrics import RuntimeMetrics
+    from ragbot.runtime.telemetry import SystemTelemetryCollector, TelemetryService
+
+    _seeded_doc(tmp_path, database, settings, embedder, vector_index)
+    coordinator = RuntimeCoordinator(
+        settings,
+        database,
+        metrics=RuntimeMetrics(),
+        telemetry=TelemetryService(SystemTelemetryCollector(), enabled=False),
+    )
+    provider = _AdmissionWatchingProvider(coordinator)
+    service = GenerationService(
+        database, settings, retrieval, provider, coordinator=coordinator
+    )
+    prepared = service.prepare(
+        chat_id=chat_id, query="zephyrquill", client_request_id="req-ordering"
+    )
+    assert isinstance(prepared, PreparedGeneration)
+    assert coordinator.active_admissions == 1
+
+    events = service.stream(prepared)
+    # Consume until the provider stream is open (first token), then
+    # simulate client disconnect: close() raises GeneratorExit at
+    # the service yield point and runs its finally block.
+    saw_token = False
+    for event in events:
+        if getattr(event, "text", "") == "alpha ":
+            saw_token = True
+            break
+    assert saw_token
+    events.close()
+
+    assert provider.closed is True
+    # Admission still held while the provider stream finalized...
+    assert provider.admissions_at_close == [1]
+    # ...and released only afterwards.
+    assert coordinator.active_admissions == 0

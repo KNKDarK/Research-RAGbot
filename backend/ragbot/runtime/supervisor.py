@@ -241,7 +241,30 @@ class SidecarSupervisor:
     @property
     def state(self) -> SidecarState:
         with self._cond:
+            self._reconcile_crash_locked()
             return self._state
+
+    def _reconcile_crash_locked(self) -> None:
+        """Reflect an unexpected exit in public state (cond held).
+
+        The owned process can die between polls (crash while
+        ready); public observers (health, diagnostics) must never
+        report it resident/ready. Mirrors the crash branch in
+        ``_ensure_ready`` without consuming restart attempts.
+        """
+        if self._state is not SidecarState.READY or self._proc is None:
+            return
+        try:
+            exited = self._proc.poll() is not None
+        except Exception:
+            logger.debug("runtime poll failed during reconcile", exc_info=True)
+            return
+        if exited:
+            self._state = SidecarState.FAILED
+            self._handle = None
+            self._proc = None
+            self._last_error = "runtime process exited unexpectedly"
+            self._cond.notify_all()
 
     @property
     def artifact_ok(self) -> bool:
@@ -262,6 +285,7 @@ class SidecarSupervisor:
 
     def diagnostics(self) -> dict[str, Any]:
         with self._cond:
+            self._reconcile_crash_locked()
             return {
                 "provider": "embedded_llamacpp",
                 "model_id": self._model_id,

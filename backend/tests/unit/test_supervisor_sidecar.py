@@ -417,6 +417,31 @@ def test_crash_while_ready_restarts_on_next_activity(
         supervisor.stop()
 
 
+def test_diagnostics_never_report_resident_after_unexpected_exit(
+    tmp_path: Path, sidecar_script: Path
+) -> None:
+    # Acceptance (f): after the owned process exits unexpectedly,
+    # public state/diagnostics must not keep reporting ready/resident
+    # while awaiting the next ensure_ready poll.
+    supervisor, pidfile = _make_supervisor(tmp_path, sidecar_script, mode="ready")
+    try:
+        supervisor.ensure_ready()
+        assert supervisor.diagnostics()["model_resident"] is True
+        pid = _read_pid(pidfile)
+        assert pid is not None
+        os.kill(pid, signal.SIGKILL)
+        proc = supervisor._proc
+        assert proc is not None
+        assert _wait_for(lambda: proc.poll() is not None, timeout=3.0)
+        assert not _pid_alive(pid)
+        diagnostics = supervisor.diagnostics()
+        assert diagnostics["model_resident"] is False
+        assert diagnostics["state"] == "failed"
+        assert supervisor.state is SidecarState.FAILED
+    finally:
+        supervisor.stop()
+
+
 def test_shutdown_while_ready(tmp_path: Path, sidecar_script: Path) -> None:
     supervisor, pidfile = _make_supervisor(tmp_path, sidecar_script, mode="ready")
     supervisor.ensure_ready()

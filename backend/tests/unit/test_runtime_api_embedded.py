@@ -357,6 +357,29 @@ def test_v7_to_v8_migration_preserves_rows_and_stales_historical(
             "'chat:req', 'api:req', '2026-12-29T00:00:00Z', "
             "'2026-12-29T00:00:00Z', '2099-01-01T00:00:00Z')"
         )
+        # Acceptance (e): documents/chunks/citations/jobs also survive.
+        conn.execute(
+            "INSERT INTO documents (id, collection_id, original_filename, "
+            "content_hash, origin, status, embedding_model, index_version) "
+            "VALUES ('doc-keep', 'default', 'paper.txt', "
+            f"'{'a' * 64}', 'uploaded', 'ready', 'bge-m3', 'idx-historical')"
+        )
+        conn.execute(
+            "INSERT INTO chunks (id, document_id, collection_id, ordinal, "
+            '"text", original_filename, content_hash, parser_version, '
+            "chunker_version, embedding_model, index_version, origin) "
+            "VALUES ('chunk-keep', 'doc-keep', 'default', 0, 'kept text', "
+            f"'paper.txt', '{'b' * 64}', 'p1', 'c1', 'bge-m3', "
+            "'idx-historical', 'uploaded')"
+        )
+        conn.execute(
+            "INSERT INTO message_citations (message_id, chunk_id, evidence_id) "
+            "VALUES ('user-keep', 'chunk-keep', 'E1')"
+        )
+        conn.execute(
+            "INSERT INTO ingestion_jobs (id, document_id, kind, status) "
+            "VALUES ('job-keep', 'doc-keep', 'ingest', 'succeeded')"
+        )
         # Rewind only the v8 bookkeeping row; re-running initialize
         # must re-apply v8 idempotently over the v7-shaped data.
         conn.execute("DELETE FROM schema_migrations WHERE version = 8")
@@ -381,5 +404,31 @@ def test_v7_to_v8_migration_preserves_rows_and_stales_historical(
     assert repo.latest_run(historical.id) is not None
     assert kv.get("offload.active_profile_id") is None
     assert kv.get("offload.desired_profile_id") is None
+    with database.connection() as conn:
+        assert (
+            conn.execute(
+                "SELECT status FROM documents WHERE id = 'doc-keep'"
+            ).fetchone()[0]
+            == "ready"
+        )
+        assert tuple(
+            conn.execute(
+                "SELECT embedding_model, index_version FROM chunks "
+                "WHERE id = 'chunk-keep'"
+            ).fetchone()
+        ) == ("bge-m3", "idx-historical")
+        assert (
+            conn.execute(
+                "SELECT evidence_id FROM message_citations "
+                "WHERE message_id = 'user-keep'"
+            ).fetchone()[0]
+            == "E1"
+        )
+        assert (
+            conn.execute(
+                "SELECT status FROM ingestion_jobs WHERE id = 'job-keep'"
+            ).fetchone()[0]
+            == "succeeded"
+        )
     # Re-running initialize is idempotent.
     assert database.initialize() == 8
