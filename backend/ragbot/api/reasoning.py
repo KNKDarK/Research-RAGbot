@@ -45,6 +45,7 @@ from ragbot.reasoning.evidence import (
     EvidenceRequest,
     MultiPaperEvidenceService,
 )
+from ragbot.runtime.coordinator import RuntimeTransitioning
 
 logger = logging.getLogger("ragbot.api.reasoning")
 
@@ -215,6 +216,13 @@ def post_answer(
             "generation_busy",
             str(exc),
             hint="another answer is being generated; retry shortly",
+        ) from exc
+    except RuntimeTransitioning as exc:
+        raise EvidenceCollectionError(
+            409,
+            "runtime_transitioning",
+            str(exc),
+            hint="a runtime profile transition is in progress; retry shortly",
         ) from exc
     except ChatNotFound as exc:
         raise EvidenceCollectionError(404, "chat_not_found", str(exc)) from exc

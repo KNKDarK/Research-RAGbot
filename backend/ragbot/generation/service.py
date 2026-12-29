@@ -46,7 +46,7 @@ import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ragbot.config import Settings
 from ragbot.documents import DocumentOrigin
@@ -61,6 +61,9 @@ from ragbot.providers.ollama import OllamaError, OllamaUnavailable
 from ragbot.retrieval.evidence import EvidenceItem
 from ragbot.retrieval.service import RetrievalResult, RetrievalService
 from ragbot.runtime.leases import InteractiveLeaseHandle, InteractiveLeaseManager
+
+if TYPE_CHECKING:  # pragma: no cover - typing only (avoids import cycle)
+    from ragbot.runtime.coordinator import AdmissionToken, RuntimeCoordinator
 from ragbot.runtime.metrics import RuntimeMetrics
 from ragbot.storage.chats import ChatRepository
 from ragbot.storage.database import Database
@@ -229,6 +232,8 @@ class PreparedGeneration:
     retrieval_timing_ms: Mapping[str, float]
     # Phase 7A interactive lease (None when coordination disabled/failed).
     lease: InteractiveLeaseHandle | None = None
+    # Phase 7B admission token (None when no coordinator configured).
+    admission_token: AdmissionToken | None = None
 
 
 @dataclass(frozen=True)
@@ -298,6 +303,7 @@ class GenerationService:
         cancel_lock: threading.Lock | None = None,
         metrics: RuntimeMetrics | None = None,
         lease_manager: InteractiveLeaseManager | None = None,
+        coordinator: RuntimeCoordinator | None = None,
     ) -> None:
         # Phase 6B sharing: the multi-paper service must draw from
         # the same generation slots and cancellation registry as
@@ -321,6 +327,7 @@ class GenerationService:
         self._cancel_lock = cancel_lock if cancel_lock is not None else threading.Lock()
         self._metrics = metrics
         self._lease_manager = lease_manager
+        self._coordinator = coordinator
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -381,7 +388,17 @@ class GenerationService:
                 limit=limit,
             )
 
+        # Phase 7B: admission gate — atomic with respect to profile
+        # transitions. May raise RuntimeTransitioning (bounded wait
+        # exhausted); the request then never starts half-admitted.
+        admission = (
+            self._coordinator.enter_generation()
+            if self._coordinator is not None
+            else None
+        )
         if not self._slots.acquire(blocking=False):
+            if admission is not None:
+                admission.release()
             raise GenerationBusy(
                 "generation is busy (concurrency limit reached); retry shortly"
             )
@@ -406,6 +423,8 @@ class GenerationService:
         except BaseException:
             if lease is not None:
                 lease.release()
+            if admission is not None:
+                admission.release()
             self._slots.release()
             raise
 
@@ -434,6 +453,8 @@ class GenerationService:
             # UNIQUE(chat_id, client_request_id) constraint.
             if lease is not None:
                 lease.release()
+            if admission is not None:
+                admission.release()
             self._slots.release()
             raced = self._requests.get_by_client_request_id(chat_id, client_request_id)
             if raced is None:  # pragma: no cover - defensive
@@ -448,6 +469,8 @@ class GenerationService:
         except BaseException:
             if lease is not None:
                 lease.release()
+            if admission is not None:
+                admission.release()
             self._slots.release()
             raise
         with self._cancel_lock:
@@ -463,6 +486,7 @@ class GenerationService:
             degraded_retrieval=result.diagnostics.degraded,
             retrieval_timing_ms=dict(result.timing_ms),
             lease=lease,
+            admission_token=admission,
         )
 
     def _existing_outcome(
@@ -819,6 +843,8 @@ class GenerationService:
         finally:
             if prepared.lease is not None:
                 prepared.lease.release()
+            if prepared.admission_token is not None:
+                prepared.admission_token.release()
             if provider_stream is not None:
                 close = getattr(provider_stream, "close", None)
                 if callable(close):

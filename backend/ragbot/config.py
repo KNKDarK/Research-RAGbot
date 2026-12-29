@@ -137,8 +137,10 @@ class Settings:
     # is bounded in-memory diagnostics only; it never affects
     # retrieval, indexing results, or answers. Interactive leases
     # coordinate background embedding across processes; execution
-    # mode above remains placement-inert metadata in this phase
-    # (adaptive offloading is Phase 7B), as do the offload_* values.
+    # mode above remains placement-inert metadata, as do the
+    # offload_observation/cooldown/max_layer_step values (reserved
+    # for the future autonomous controller). Phase 7B adds manual,
+    # operator-activated profiles only; see profile_transition_wait.
     runtime_telemetry_enabled: bool = True
     runtime_gpu_inspection_enabled: bool = False
     runtime_telemetry_history_size: int = 120
@@ -146,6 +148,9 @@ class Settings:
     interactive_lease_ttl_seconds: int = 30
     interactive_lease_heartbeat_seconds: int = 10
     background_poll_interval_seconds: float = 1.0
+    # Phase 7B: bounded wait (seconds) for profile transitions and
+    # for generation admission while a transition is in progress.
+    profile_transition_wait_seconds: float = 60.0
     ingestion_workers: int = 1
     ingestion_lease_seconds: int = 120
     ingestion_poll_interval_seconds: float = 1.0
@@ -264,6 +269,11 @@ class Settings:
             raise ConfigurationError(
                 "background_poll_interval_seconds must be in (0, 60], "
                 f"got {self.background_poll_interval_seconds}"
+            )
+        if not 0 < self.profile_transition_wait_seconds <= 600:
+            raise ConfigurationError(
+                "profile_transition_wait_seconds must be in (0, 600], "
+                f"got {self.profile_transition_wait_seconds}"
             )
         if self.multi_paper_min_papers > self.multi_paper_max_papers:
             raise ConfigurationError(
@@ -616,6 +626,9 @@ class Settings:
             ),
             background_poll_interval_seconds=get_float(
                 "RAG_BACKGROUND_POLL_INTERVAL_SECONDS", 1.0
+            ),
+            profile_transition_wait_seconds=get_float(
+                "RAG_PROFILE_TRANSITION_WAIT_SECONDS", 60.0
             ),
             generation_timeout_seconds=get_float(
                 "RAG_GENERATION_TIMEOUT_SECONDS", 120.0

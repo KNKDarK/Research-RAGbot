@@ -48,6 +48,7 @@ from ragbot.reasoning.evidence import (
     MultiPaperEvidenceService,
 )
 from ragbot.retrieval.service import RetrievalService
+from ragbot.runtime.capabilities import OllamaAdapter
 from ragbot.runtime.coordinator import RuntimeCoordinator
 from ragbot.runtime.metrics import RuntimeMetrics
 from ragbot.runtime.telemetry import (
@@ -121,15 +122,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     generation_slots = threading.BoundedSemaphore(settings.generation_slots)
     cancel_events: dict[str, threading.Event] = {}
     cancel_lock = threading.Lock()
+    # Phase 7B: one generation client shared by the adapter and both
+    # generation services, so profile application (allowlisted
+    # per-request options) takes effect at request boundaries only.
+    generation_client = OllamaClient(
+        settings, timeout=settings.generation_timeout_seconds
+    )
+    inspection_client = OllamaClient(settings, timeout=5.0)
+    adapter = OllamaAdapter(generation_client, settings, probe_client=inspection_client)
     coordinator = RuntimeCoordinator(
         settings,
         database,
         metrics=metrics,
         telemetry=telemetry,
-        ollama_client=OllamaClient(settings, timeout=5.0),
+        ollama_client=inspection_client,
         slots=generation_slots,
         cancel_events=cancel_events,
         cancel_lock=cancel_lock,
+        adapter=adapter,
     )
     app.state.runtime_coordinator = coordinator
     app.state.runtime_metrics = metrics
@@ -159,10 +169,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # slot semaphore and cancellation registry so the configured
     # concurrency bound and the cancel endpoint apply across modes.
     # Phase 7A: both also share the coordinator's interactive-lease
-    # manager and metrics sink.
-    generation_client = OllamaClient(
-        settings, timeout=settings.generation_timeout_seconds
-    )
+    # manager and metrics sink. Phase 7B: shared admission gate.
     generation_service = GenerationService(
         database,
         settings,
@@ -173,6 +180,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cancel_lock=cancel_lock,
         metrics=metrics,
         lease_manager=coordinator.lease_manager,
+        coordinator=coordinator,
     )
     app.state.multi_paper_generation_service = MultiPaperGenerationService(
         database,
@@ -185,11 +193,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cancel_lock=cancel_lock,
         metrics=metrics,
         lease_manager=coordinator.lease_manager,
+        coordinator=coordinator,
     )
     # A previous process may have died mid-generation: its running
     # requests are interrupted (never completed) before serving.
     interrupted = generation_service.reconcile_interrupted()
     app.state.generation_service = generation_service
+    # Phase 7B: restore a persisted verified profile (options only —
+    # no model load, no inference, never an unverified profile).
+    coordinator.restore_at_startup()
     if interrupted:
         logger.warning(
             "startup reconciliation marked %d generation request(s) interrupted",

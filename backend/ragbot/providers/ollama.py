@@ -33,6 +33,7 @@ import codecs
 import json
 import math
 import random
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -274,10 +275,59 @@ class OllamaClient:
             stream_transport or _urllib_stream_transport
         )
         self._timeout = timeout
+        # Phase 7B: operator-activated profile options (allowlisted,
+        # per-request). Empty = settings-derived options exactly as
+        # before. Transitions only ever change this while the
+        # application is idle (coordinator barrier), so a stream in
+        # flight can never observe a mid-stream change.
+        self._profile_lock = threading.Lock()
+        self._profile_options: dict[str, Any] = {}
 
     @property
     def settings(self) -> Settings:
         return self._settings
+
+    # -- Phase 7B profile options (allowlisted, requested-only) ----------------
+
+    #: The only generation-option keys this client will ever send
+    #: from a profile. Anything else (e.g. num_gpu) is rejected here
+    #: as defense in depth behind the adapter allowlist.
+    PROFILE_OPTION_KEYS = frozenset({"num_ctx", "num_predict", "temperature"})
+
+    def set_profile_options(self, options: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Replace profile-requested generation options.
+
+        Only allowlisted keys with numeric values are accepted;
+        anything else raises ``ValueError`` and leaves the current
+        options untouched. Returns the effective options now in force.
+        """
+        candidate: dict[str, Any] = dict(options) if options else {}
+        for key, value in candidate.items():
+            if key not in self.PROFILE_OPTION_KEYS:
+                raise ValueError(f"profile option {key!r} is not allowlisted")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError(f"profile option {key!r} must be numeric")
+        with self._profile_lock:
+            self._profile_options = candidate
+        return self.generation_options()
+
+    def generation_options(self) -> dict[str, Any]:
+        """Effective generation options (settings + profile overrides)."""
+        with self._profile_lock:
+            overrides = dict(self._profile_options)
+        options: dict[str, Any] = {
+            "temperature": self._settings.temperature,
+            "num_ctx": self._settings.num_ctx,
+            "num_predict": self._settings.num_predict,
+        }
+        options.update(overrides)
+        return options
+
+    @property
+    def profile_options(self) -> dict[str, Any]:
+        """Currently applied profile-requested options (a copy)."""
+        with self._profile_lock:
+            return dict(self._profile_options)
 
     def _request(
         self,
@@ -477,11 +527,7 @@ class OllamaClient:
                 "model": model_name,
                 "prompt": prompt,
                 "stream": False,
-                "options": {
-                    "temperature": self._settings.temperature,
-                    "num_ctx": self._settings.num_ctx,
-                    "num_predict": self._settings.num_predict,
-                },
+                "options": self.generation_options(),
             },
         )
         response = body.get("response")
@@ -513,11 +559,7 @@ class OllamaClient:
             "model": model_name,
             "prompt": prompt,
             "stream": True,
-            "options": {
-                "temperature": self._settings.temperature,
-                "num_ctx": self._settings.num_ctx,
-                "num_predict": self._settings.num_predict,
-            },
+            "options": self.generation_options(),
         }
         yield from self._iter_generate_stream(payload)
 

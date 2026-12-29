@@ -51,7 +51,7 @@ import time
 import uuid
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ragbot.config import Settings
 from ragbot.documents import DocumentOrigin
@@ -101,6 +101,9 @@ from ragbot.retrieval.evidence import EvidenceItem
 from ragbot.retrieval.service import RetrievalService
 from ragbot.runtime.leases import InteractiveLeaseHandle, InteractiveLeaseManager
 from ragbot.runtime.metrics import RuntimeMetrics
+
+if TYPE_CHECKING:  # pragma: no cover - typing only (avoids import cycle)
+    from ragbot.runtime.coordinator import AdmissionToken, RuntimeCoordinator
 from ragbot.storage.database import Database
 from ragbot.storage.records import GenerationRequestRecord
 from ragbot.storage.states import GenerationRequestStatus
@@ -143,6 +146,8 @@ class PreparedMultiPaper:
     collection_error: EvidenceCollectionError | None = None
     # Phase 7A interactive lease (None when coordination off/failed).
     lease: InteractiveLeaseHandle | None = None
+    # Phase 7B admission token (None when no coordinator configured).
+    admission_token: AdmissionToken | None = None
 
 
 def _matrix_hash(bundle: CollectionResponse) -> str:
@@ -265,6 +270,7 @@ class MultiPaperGenerationService(GenerationService):
         cancel_lock: threading.Lock | None = None,
         metrics: RuntimeMetrics | None = None,
         lease_manager: InteractiveLeaseManager | None = None,
+        coordinator: RuntimeCoordinator | None = None,
     ) -> None:
         super().__init__(
             database,
@@ -276,6 +282,7 @@ class MultiPaperGenerationService(GenerationService):
             cancel_lock=cancel_lock,
             metrics=metrics,
             lease_manager=lease_manager,
+            coordinator=coordinator,
         )
         self._evidence_service = evidence_service
 
@@ -328,7 +335,15 @@ class MultiPaperGenerationService(GenerationService):
                 existing, query=query, ids=tuple(ids), facets=tuple(facets)
             )
 
+        # Phase 7B: admission gate (atomic vs profile transitions).
+        admission = (
+            self._coordinator.enter_generation()
+            if self._coordinator is not None
+            else None
+        )
         if not self._slots.acquire(blocking=False):
+            if admission is not None:
+                admission.release()
             raise GenerationBusy(
                 "generation is busy (concurrency limit reached); retry shortly"
             )
@@ -361,10 +376,13 @@ class MultiPaperGenerationService(GenerationService):
                 model=model,
                 exc=exc,
                 lease=lease,
+                admission_token=admission,
             )
         except BaseException:
             if lease is not None:
                 lease.release()
+            if admission is not None:
+                admission.release()
             self._slots.release()
             raise
 
@@ -378,10 +396,13 @@ class MultiPaperGenerationService(GenerationService):
                 model=model,
                 bundle=bundle,
                 lease=lease,
+                admission_token=admission,
             )
         except sqlite3.IntegrityError:
             if lease is not None:
                 lease.release()
+            if admission is not None:
+                admission.release()
             self._slots.release()
             raced = self._requests.get_by_client_request_id(chat_id, client_request_id)
             if raced is None:  # pragma: no cover - defensive
@@ -392,6 +413,8 @@ class MultiPaperGenerationService(GenerationService):
         except BaseException:
             if lease is not None:
                 lease.release()
+            if admission is not None:
+                admission.release()
             self._slots.release()
             raise
 
@@ -406,6 +429,7 @@ class MultiPaperGenerationService(GenerationService):
         model: str,
         bundle: CollectionResponse,
         lease: InteractiveLeaseHandle | None = None,
+        admission_token: AdmissionToken | None = None,
     ) -> PreparedMultiPaper:
         paper_rows = {row.document_id: row for row in bundle.papers}
         items = tuple(
@@ -449,6 +473,7 @@ class MultiPaperGenerationService(GenerationService):
             paper_rows=paper_rows,
             warnings=warnings,
             lease=lease,
+            admission_token=admission_token,
         )
 
     def _mp_existing_outcome(
@@ -488,6 +513,7 @@ class MultiPaperGenerationService(GenerationService):
         model: str,
         exc: EvidenceCollectionError,
         lease: InteractiveLeaseHandle | None = None,
+        admission_token: AdmissionToken | None = None,
     ) -> PreparedMultiPaper:
         """Persist failed (matrix incomplete) and hand back an error stream."""
         user_message = self._chats.add_message(
@@ -515,6 +541,8 @@ class MultiPaperGenerationService(GenerationService):
         except BaseException:
             if lease is not None:
                 lease.release()
+            if admission_token is not None:
+                admission_token.release()
             self._slots.release()
             raise
         with self._cancel_lock:
@@ -537,6 +565,7 @@ class MultiPaperGenerationService(GenerationService):
             warnings=(),
             collection_error=exc,
             lease=lease,
+            admission_token=admission_token,
         )
 
     # -- streaming --------------------------------------------------------------------
@@ -1006,6 +1035,8 @@ class MultiPaperGenerationService(GenerationService):
         finally:
             if prepared.lease is not None:
                 prepared.lease.release()
+            if prepared.admission_token is not None:
+                prepared.admission_token.release()
             self._unregister(request.id)
             self._slots.release()
 

@@ -216,8 +216,20 @@ def test_coordinator_diagnostics_shape_and_offload_status(
     assert diagnostics["background_deferred"] is False
     assert diagnostics["active_generations"] == 0
     assert diagnostics["generation_slots"] == settings.generation_slots
-    assert diagnostics["offload"]["status"] == "not_implemented"
-    assert diagnostics["offload"]["control"] == "unmanaged"
+    offload = diagnostics["offload"]
+    assert offload["autonomous_controller"] == "not_implemented"
+    assert offload["control"] == "unmanaged"
+    # No adapter configured in this test: capabilities unknown, and
+    # requested options are empty (never fabricated).
+    assert offload["provider_capabilities"] is None
+    assert offload["explicit_layer_control"] == "unknown"
+    assert offload["active_profile"] is None
+    assert offload["requested_options"] == {}
+    assert offload["observed_placement"] is None
+    assert offload["compatible_verified_profiles"] == 0
+    assert offload["last_benchmark"] is None
+    assert offload["transition"]["state"] == "idle"
+    assert offload["transition"]["last_error"] is None
     assert isinstance(diagnostics["metrics"]["operations"], dict)
 
 
@@ -245,8 +257,15 @@ def test_runtime_endpoint_shape_and_privacy(settings: Settings, tmp_path: Path) 
             "offload",
         ):
             assert key in body, key
-        assert body["offload"]["status"] == "not_implemented"
+        assert body["offload"]["autonomous_controller"] == "not_implemented"
         assert body["offload"]["control"] == "unmanaged"
+        # Lifespan wires the real Ollama adapter: explicit layer
+        # control is honestly unsupported; requested != observed.
+        assert body["offload"]["explicit_layer_control"] == "unsupported"
+        caps = body["offload"]["provider_capabilities"]
+        assert caps["placement_management"] == "provider_managed"
+        assert body["offload"]["active_profile"] is None
+        assert body["offload"]["observed_placement"] is None
         assert body["execution_mode"] == settings.execution_mode.value
         assert body["generation_slots"] == settings.generation_slots
         assert body["ollama"]["status"] in {
@@ -348,7 +367,7 @@ def test_runtime_config_valid_overrides(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_v5_to_v6_migration_preserves_rows(
+def test_v6_to_v7_migration_preserves_rows(
     database: Database, settings: Settings
 ) -> None:
     chats = ChatRepository(database)
@@ -372,14 +391,24 @@ def test_v5_to_v6_migration_preserves_rows(
         model="fake-qwen:2b",
     )
 
-    # Roll the schema back to v5 shape, then re-run migrations.
+    # A pre-existing v6 lease row also survives.
     with database.connection() as conn:
-        conn.execute("DROP TABLE runtime_interactive_leases")
-        conn.execute("DELETE FROM schema_migrations WHERE version = 6")
-    assert database.schema_version() == 5
+        conn.execute(
+            "INSERT INTO runtime_interactive_leases (id, request_id, owner, "
+            "acquired_at, heartbeat_at, expires_at) VALUES ('lease-keep', "
+            "'chat:req', 'api:req', '2026-12-29T00:00:00Z', "
+            "'2026-12-29T00:00:00Z', '2099-01-01T00:00:00Z')"
+        )
 
-    assert database.initialize() == 6
+    # Roll the schema back to v6 shape, then re-run migrations to v7.
+    with database.connection() as conn:
+        conn.execute("DROP TABLE offload_benchmark_runs")
+        conn.execute("DROP TABLE offload_profiles")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 7")
     assert database.schema_version() == 6
+
+    assert database.initialize() == 7
+    assert database.schema_version() == 7
 
     kept_chat = chats.get_chat(chat.id)
     assert kept_chat is not None and kept_chat.title == "Keep me"
@@ -387,10 +416,13 @@ def test_v5_to_v6_migration_preserves_rows(
     assert kept is not None and kept.query == "preservation probe"
     with database.connection() as conn:
         assert (
-            conn.execute("SELECT COUNT(*) FROM runtime_interactive_leases").fetchone()[
-                0
-            ]
+            conn.execute("SELECT id FROM runtime_interactive_leases").fetchone()[0]
+            == "lease-keep"
+        )
+        assert conn.execute("SELECT COUNT(*) FROM offload_profiles").fetchone()[0] == 0
+        assert (
+            conn.execute("SELECT COUNT(*) FROM offload_benchmark_runs").fetchone()[0]
             == 0
         )
     # Re-running initialize is idempotent.
-    assert database.initialize() == 6
+    assert database.initialize() == 7

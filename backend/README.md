@@ -938,3 +938,113 @@ with fake providers only. The two-process smoke is opt-in
 (`RAGBOT_TWO_PROCESS_SMOKE=1`) and passed when run; the guarded
 live `/api/ps` integration test self-skips without a reachable
 Ollama. **Live GPU/Ollama inspection behavior remains unverified.**
+
+## Manual offload profiles & benchmarks (Phase 7B)
+
+Phase 7B adds the verified profile catalog for later adaptive
+offloading. It is **manual and operator-driven only**: no
+autonomous profile selection, no continuous layer adjustment, no
+live migration during generation, no Ollama restart/reload, and no
+acceleration claim from device detection. Autonomous adaptation
+remains a later phase (7C).
+
+### Provider capabilities — what Ollama can honestly do
+
+`ragbot/runtime/capabilities.py` defines the contract (placement
+management, explicit generation-option support, GPU-layer request
+support, explicit layer control, placement inspection, apply
+boundary, model reload, catalog verification, layer-count
+metadata). For the Ollama adapter the honest stance is:
+placement is **provider-managed**; deterministic arbitrary layer
+counts are **unsupported** (`explicit_layer_control =
+"unsupported"`); GPU-layer requests are never sent (`num_gpu`,
+`num_thread`, `main_gpu`, `tensor_split` are never passed);
+placement inspection is unavailable. `/api/ps` and `size_vram`
+never reveal a layer count or CPU/GPU split, and a requested
+option is never reported as observed placement. The only profiles
+the Ollama adapter can represent are `provider_default` with
+allowlisted generation options (`num_ctx`, `num_predict`,
+`temperature`), applied per request. `cpu_requested` /
+`explicit_gpu_layers` profiles exist in the model but are rejected
+for Ollama with an actionable unsupported error — never silently
+mapped to default. (Ollama may use the GPU internally by default;
+we neither control nor claim that.)
+
+### Profiles, identity, and verification states
+
+Profiles (`offload_profiles`, schema v7) are identified by a hash
+of provider + exact model + runtime version + kind + allowlisted
+options + context/generation config + hardware fingerprint.
+Changing the LLM, runtime, context, options, or hardware produces
+a different (stale) profile — results never carry over silently.
+States: `unverified → verified | not_beneficial | rejected`, plus
+`stale` on identity mismatch. *Verified* means a real opt-in
+benchmark executed successfully with a compatible fingerprint —
+it does not mean faster. Benchmark runs are retention-bounded
+(10/profile). Startup never loads a model, runs a benchmark, or
+restores an unverified/experimental profile; only a verified,
+compatible profile's (in-memory) options are restored.
+
+### Benchmarking (explicit opt-in only)
+
+```bash
+python -m ragbot.offload_admin capabilities   # read-only
+python -m ragbot.offload_admin profiles        # read-only
+python -m ragbot.offload_admin status          # read-only
+python -m ragbot.offload_admin benchmark --profile default \
+    --allow-model-inference
+python -m ragbot.offload_admin activate --profile <id>
+```
+
+Benchmarking requires `--allow-model-inference`, the exact
+configured model already installed (never pulled), a fixed
+synthetic prompt (never user content), a bounded wait for
+foreground idleness coordinated through the 7A interactive lease,
+and it never activates the profile. Metrics per run: warmup vs
+measured accounting, TTFT, total duration, provider
+load/prompt-eval/eval durations and counts when supplied,
+provider-derived tokens/second only from provider metadata
+(fragment rates are labelled estimates and never qualify
+throughput), memory available before/after when available, and
+bounded failure reasons (including OOM-like provider failures).
+Outcomes: `verified`, `not_beneficial` (improvement over the
+active verified baseline below `RAG_OFFLOAD_MIN_IMPROVEMENT`),
+`rejected`, `stale`. Failures preserve the previous active profile.
+
+### Manual activation and the idle-transition barrier
+
+`activate` records operator intent (unverified profiles require
+`--experimental` and are marked experimental; stale profiles are
+refused). The API applies the profile atomically at the next idle
+request boundary: new admissions are gated while active
+generations drain (bounded by
+`RAG_PROFILE_TRANSITION_WAIT_SECONDS`), background work is deferred
+via the coordination lease, options are applied per-request, and
+failure restores the previous profile with a latched, bounded
+error. Requests arriving mid-transition wait boundedly, then
+receive `409 runtime_transitioning`. Options never change
+mid-stream; a request always finishes under its starting profile.
+The application tracks only its own requests — external Ollama
+clients are outside its control. No model is loaded/unloaded/
+reloaded by any of this (Ollama has no supported reload operation
+here), and documents/chunks/indexes/chats are never modified by
+transitions.
+
+### Diagnostics
+
+`GET /api/v1/runtime` `offload` block: provider capabilities,
+`explicit_layer_control`, active profile (id/kind/state/
+experimental), requested options, observed placement (unknown for
+Ollama), compatible verified-profile count, last benchmark,
+transition state + last error, and
+`autonomous_controller: "not_implemented"`. No arbitrary option
+submission, load/unload controls, shell, paths, or secrets.
+
+Verification status: unit tests use fake adapters/providers and
+temp databases (38 new tests; fake benchmarks structurally cannot
+create verified claims). Guarded live tests (capability
+inspection, CPU benchmark under `RAGBOT_LIVE_BENCHMARK=1`, NVIDIA
+under `RAGBOT_NVIDIA_BENCHMARK=1`, AMD under
+`RAGBOT_AMD_BENCHMARK=1`) self-skip without prerequisites.
+**Live CPU/NVIDIA/AMD behavior remains unverified.** The Phase 6B
+deferred-evidence citation limitation remains documented and open.

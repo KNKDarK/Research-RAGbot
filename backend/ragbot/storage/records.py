@@ -437,3 +437,129 @@ class GenerationRequestRecord:
                 json.loads(row["coverage_json"]) if row["coverage_json"] else None
             ),
         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 7B offload profiles + benchmark runs (low-frequency metadata)
+# ---------------------------------------------------------------------------
+
+PROFILE_STATES = ("unverified", "verified", "not_beneficial", "rejected", "stale")
+PROFILE_KINDS = (
+    "provider_default",
+    "cpu_requested",
+    "provider_managed_gpu",
+    "explicit_gpu_layers",
+)
+BENCHMARK_OUTCOMES = ("verified", "not_beneficial", "rejected", "stale")
+
+
+@dataclass(frozen=True)
+class OffloadProfileRecord:
+    """One offload profile definition + verification state (Phase 7B).
+
+    ``options`` are the allowlisted *requested* generation options;
+    ``observed_placement`` is separately recorded observed behavior
+    (JSON object) or ``None`` (unknown). A requested option is never
+    promoted into observed placement.
+    """
+
+    id: str
+    provider: str
+    model: str
+    kind: str
+    options: dict[str, Any]
+    num_ctx: int
+    num_predict: int
+    total_layers: int | None
+    requested_gpu_layers: int | None
+    observed_placement: dict[str, Any] | None
+    state: str
+    failure_reason: str | None
+    hardware_fingerprint: str
+    runtime_version: str | None
+    benchmark_summary: dict[str, Any] | None
+    last_benchmark_at: str | None
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> OffloadProfileRecord:
+        return cls(
+            id=row["id"],
+            provider=row["provider"],
+            model=row["model"],
+            kind=row["kind"],
+            options=_loads_object(row["options_json"]),
+            num_ctx=row["num_ctx"],
+            num_predict=row["num_predict"],
+            total_layers=row["total_layers"],
+            requested_gpu_layers=row["requested_gpu_layers"],
+            observed_placement=(
+                _loads_object(row["observed_placement_json"])
+                if row["observed_placement_json"]
+                else None
+            ),
+            state=row["state"],
+            failure_reason=row["failure_reason"],
+            hardware_fingerprint=row["hardware_fingerprint"],
+            runtime_version=row["runtime_version"],
+            benchmark_summary=(
+                _loads_object(row["benchmark_summary_json"])
+                if row["benchmark_summary_json"]
+                else None
+            ),
+            last_benchmark_at=row["last_benchmark_at"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+
+@dataclass(frozen=True)
+class OffloadBenchmarkRunRecord:
+    """One bounded benchmark execution record (Phase 7B).
+
+    Timing fields are ``None`` when the provider did not supply
+    trustworthy metadata — never fabricated. ``provider_tokens_
+    per_second`` exists only when computed from provider-supplied
+    eval count/duration.
+    """
+
+    id: str
+    profile_id: str
+    recorded_at: str
+    outcome: str
+    failure_reason: str | None
+    warmup_count: int
+    measured_count: int
+    ttft_ms: float | None
+    total_ms: float | None
+    provider_load_duration_ms: float | None
+    provider_prompt_eval_count: int | None
+    provider_prompt_eval_duration_ms: float | None
+    provider_eval_count: int | None
+    provider_eval_duration_ms: float | None
+    provider_tokens_per_second: float | None
+    memory_before_bytes: int | None
+    memory_after_bytes: int | None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> OffloadBenchmarkRunRecord:
+        return cls(
+            id=row["id"],
+            profile_id=row["profile_id"],
+            recorded_at=row["recorded_at"],
+            outcome=row["outcome"],
+            failure_reason=row["failure_reason"],
+            warmup_count=row["warmup_count"],
+            measured_count=row["measured_count"],
+            ttft_ms=row["ttft_ms"],
+            total_ms=row["total_ms"],
+            provider_load_duration_ms=row["provider_load_duration_ms"],
+            provider_prompt_eval_count=row["provider_prompt_eval_count"],
+            provider_prompt_eval_duration_ms=row["provider_prompt_eval_duration_ms"],
+            provider_eval_count=row["provider_eval_count"],
+            provider_eval_duration_ms=row["provider_eval_duration_ms"],
+            provider_tokens_per_second=row["provider_tokens_per_second"],
+            memory_before_bytes=row["memory_before_bytes"],
+            memory_after_bytes=row["memory_after_bytes"],
+        )

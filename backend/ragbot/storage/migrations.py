@@ -425,6 +425,57 @@ CREATE INDEX idx_runtime_interactive_leases_expires
     ON runtime_interactive_leases(expires_at);
 """
 
+_OFFLOAD_PROFILES_SCHEMA = """
+-- Phase 7B: low-frequency offload profile definitions + benchmark
+-- metadata. Stores NO absolute paths, secrets, prompts, or content;
+-- benchmark runs are retention-bounded per profile (see repository).
+CREATE TABLE offload_profiles (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    num_ctx INTEGER NOT NULL,
+    num_predict INTEGER NOT NULL,
+    total_layers INTEGER,
+    requested_gpu_layers INTEGER,
+    observed_placement_json TEXT,
+    state TEXT NOT NULL,
+    failure_reason TEXT,
+    hardware_fingerprint TEXT NOT NULL,
+    runtime_version TEXT,
+    benchmark_summary_json TEXT,
+    last_benchmark_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_offload_profiles_state ON offload_profiles(state);
+
+CREATE TABLE offload_benchmark_runs (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES offload_profiles(id) ON DELETE CASCADE,
+    recorded_at TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    failure_reason TEXT,
+    warmup_count INTEGER NOT NULL,
+    measured_count INTEGER NOT NULL,
+    ttft_ms REAL,
+    total_ms REAL,
+    provider_load_duration_ms REAL,
+    provider_prompt_eval_count INTEGER,
+    provider_prompt_eval_duration_ms REAL,
+    provider_eval_count INTEGER,
+    provider_eval_duration_ms REAL,
+    provider_tokens_per_second REAL,
+    memory_before_bytes INTEGER,
+    memory_after_bytes INTEGER
+);
+
+CREATE INDEX idx_offload_benchmark_runs_profile
+    ON offload_benchmark_runs(profile_id, recorded_at);
+"""
+
 
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(version=1, name="initial_schema", sql=_INITIAL_SCHEMA),
@@ -449,6 +500,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=6,
         name="runtime_interactive_leases",
         sql=_RUNTIME_LEASES_SCHEMA,
+    ),
+    Migration(
+        version=7,
+        name="offload_profiles_and_benchmarks",
+        sql=_OFFLOAD_PROFILES_SCHEMA,
     ),
 )
 

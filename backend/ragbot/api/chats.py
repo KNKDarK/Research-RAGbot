@@ -51,6 +51,7 @@ from ragbot.retrieval.service import (
     RetrievalIndexUnavailable,
     RetrievalRebuildRequired,
 )
+from ragbot.runtime.coordinator import RuntimeTransitioning
 from ragbot.storage.chats import ChatRepository
 from ragbot.storage.database import Database
 from ragbot.storage.documents import DocumentRepository
@@ -460,6 +461,13 @@ def stream_chat(
             "generation_busy",
             str(exc),
             hint="another answer is being generated; retry shortly",
+        ) from exc
+    except RuntimeTransitioning as exc:
+        raise ChatApiError(
+            409,
+            "runtime_transitioning",
+            str(exc),
+            hint="a runtime profile transition is in progress; retry shortly",
         ) from exc
     except ChatNotFound as exc:
         raise ChatApiError(404, "chat_not_found", str(exc)) from exc
