@@ -390,6 +390,23 @@ CREATE INDEX idx_generation_requests_chat
     ON generation_requests(chat_id, created_at);
 """
 
+_MULTI_PAPER_GENERATION_SCHEMA = """
+-- Phase 6B: multi-paper synthesis requests share the generation
+-- lifecycle. mode distinguishes them from single-paper chats;
+-- matrix_hash identifies the exact 6A evidence bundle consumed,
+-- subquestions_json stores the resolved facets, and rounds_used /
+-- coverage_json record deferred-evidence processing and the final
+-- per-paper coverage summary. Existing rows default to
+-- single_paper with NULL 6B fields.
+ALTER TABLE generation_requests ADD COLUMN mode TEXT NOT NULL
+    DEFAULT 'single_paper'
+    CHECK (mode IN ('single_paper', 'multi_paper'));
+ALTER TABLE generation_requests ADD COLUMN matrix_hash TEXT;
+ALTER TABLE generation_requests ADD COLUMN subquestions_json TEXT;
+ALTER TABLE generation_requests ADD COLUMN rounds_used INTEGER;
+ALTER TABLE generation_requests ADD COLUMN coverage_json TEXT;
+"""
+
 
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(version=1, name="initial_schema", sql=_INITIAL_SCHEMA),
@@ -404,6 +421,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=4,
         name="generation_requests_and_message_status",
         sql=_GENERATION_REQUESTS_SCHEMA,
+    ),
+    Migration(
+        version=5,
+        name="multi_paper_generation_requests",
+        sql=_MULTI_PAPER_GENERATION_SCHEMA,
     ),
 )
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -36,6 +37,7 @@ from ragbot.api.reasoning import router as reasoning_router
 from ragbot.api.search import SearchApiError
 from ragbot.api.search import router as search_router
 from ragbot.config import Settings
+from ragbot.generation.multi_paper import MultiPaperGenerationService
 from ragbot.generation.service import GenerationService
 from ragbot.providers.ollama import OllamaClient
 from ragbot.providers.qdrant import QdrantVectorIndex
@@ -116,11 +118,33 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.multi_paper_evidence_service = MultiPaperEvidenceService(
         database, settings, retrieval_service
     )
+    # Phase 6B: single-paper and multi-paper generation share one
+    # slot semaphore and cancellation registry so the configured
+    # concurrency bound and the cancel endpoint apply across modes.
+    generation_slots = threading.BoundedSemaphore(settings.generation_slots)
+    cancel_events: dict[str, threading.Event] = {}
+    cancel_lock = threading.Lock()
+    generation_client = OllamaClient(
+        settings, timeout=settings.generation_timeout_seconds
+    )
     generation_service = GenerationService(
         database,
         settings,
         retrieval_service,
-        OllamaClient(settings, timeout=settings.generation_timeout_seconds),
+        generation_client,
+        slots=generation_slots,
+        cancel_events=cancel_events,
+        cancel_lock=cancel_lock,
+    )
+    app.state.multi_paper_generation_service = MultiPaperGenerationService(
+        database,
+        settings,
+        retrieval_service,
+        generation_client,
+        app.state.multi_paper_evidence_service,
+        slots=generation_slots,
+        cancel_events=cancel_events,
+        cancel_lock=cancel_lock,
     )
     # A previous process may have died mid-generation: its running
     # requests are interrupted (never completed) before serving.
@@ -144,6 +168,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.generation_service = None
         app.state.retrieval_service = None
         app.state.multi_paper_evidence_service = None
+        app.state.multi_paper_generation_service = None
         app.state.database = None
         database.close()
         logger.info("backend stopped")
@@ -163,6 +188,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.database = None
     app.state.retrieval_service = None
     app.state.multi_paper_evidence_service = None
+    app.state.multi_paper_generation_service = None
     app.state.generation_service = None
     app.state.ready = False
 

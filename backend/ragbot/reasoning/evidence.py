@@ -259,6 +259,60 @@ def _normalize_facet_key(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
+def resolve_facets(
+    query: str,
+    subquestions: list[str] | None,
+    *,
+    max_subquestions: int,
+) -> list[str]:
+    """Resolve caller facets (shared by 6A collection and 6B synthesis).
+
+    Absent subquestions yield the original query as the single facet.
+    Blank or duplicate-after-normalization facets are rejected.
+    """
+    if subquestions is None:
+        return [query]
+    facets: list[str] = []
+    seen: set[str] = set()
+    for raw in subquestions:
+        facet = raw.strip()
+        if not facet:
+            raise EvidenceCollectionError(
+                422,
+                "invalid_request",
+                "subquestions must not contain blank entries",
+            )
+        if len(facet) > MAX_SUBQUESTION_LENGTH:
+            raise EvidenceCollectionError(
+                422,
+                "invalid_request",
+                f"subquestion exceeds {MAX_SUBQUESTION_LENGTH} characters",
+            )
+        key = _normalize_facet_key(facet)
+        if key in seen:
+            raise EvidenceCollectionError(
+                422,
+                "invalid_request",
+                "subquestions must be distinct after normalization",
+            )
+        seen.add(key)
+        facets.append(facet)
+    if not facets:
+        raise EvidenceCollectionError(
+            422,
+            "invalid_request",
+            "subquestions must contain at least one facet when provided; "
+            "omit the field to use the original query as the single facet",
+        )
+    if len(facets) > max_subquestions:
+        raise EvidenceCollectionError(
+            422,
+            "invalid_request",
+            f"at most {max_subquestions} subquestions are allowed",
+        )
+    return facets
+
+
 class MultiPaperEvidenceService:
     """Bounded, sequential, read-only multi-paper evidence fan-out."""
 
@@ -323,49 +377,11 @@ class MultiPaperEvidenceService:
     # -- validation ---------------------------------------------------------
 
     def _resolve_facets(self, request: EvidenceRequest) -> list[str]:
-        settings = self._settings
-        if request.subquestions is None:
-            return [request.query]
-        facets: list[str] = []
-        seen: set[str] = set()
-        for raw in request.subquestions:
-            facet = raw.strip()
-            if not facet:
-                raise EvidenceCollectionError(
-                    422,
-                    "invalid_request",
-                    "subquestions must not contain blank entries",
-                )
-            if len(facet) > MAX_SUBQUESTION_LENGTH:
-                raise EvidenceCollectionError(
-                    422,
-                    "invalid_request",
-                    f"subquestion exceeds {MAX_SUBQUESTION_LENGTH} characters",
-                )
-            key = _normalize_facet_key(facet)
-            if key in seen:
-                raise EvidenceCollectionError(
-                    422,
-                    "invalid_request",
-                    "subquestions must be distinct after normalization",
-                )
-            seen.add(key)
-            facets.append(facet)
-        if not facets:
-            raise EvidenceCollectionError(
-                422,
-                "invalid_request",
-                "subquestions must contain at least one facet when provided; "
-                "omit the field to use the original query as the single facet",
-            )
-        if len(facets) > settings.multi_paper_max_subquestions:
-            raise EvidenceCollectionError(
-                422,
-                "invalid_request",
-                f"at most {settings.multi_paper_max_subquestions} "
-                "subquestions are allowed",
-            )
-        return facets
+        return resolve_facets(
+            request.query,
+            request.subquestions,
+            max_subquestions=self._settings.multi_paper_max_subquestions,
+        )
 
     def _resolve_selection(self, request: EvidenceRequest) -> list[str]:
         settings = self._settings

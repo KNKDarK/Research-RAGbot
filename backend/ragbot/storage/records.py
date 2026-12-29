@@ -381,6 +381,12 @@ class GenerationRequestRecord:
     warnings: tuple[str, ...]
     created_at: str
     finished_at: str | None
+    # Phase 6B multi-paper fields (defaults keep pre-6B rows usable).
+    mode: str = "single_paper"
+    matrix_hash: str | None = None
+    subquestions: tuple[str, ...] = ()
+    rounds_used: int | None = None
+    coverage: dict[str, Any] | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> GenerationRequestRecord:
@@ -400,4 +406,11 @@ class GenerationRequestRecord:
             warnings=_loads_list(row["warnings_json"]),
             created_at=row["created_at"],
             finished_at=row["finished_at"],
+            mode=row["mode"] or "single_paper",
+            matrix_hash=row["matrix_hash"],
+            subquestions=tuple(_loads_list(row["subquestions_json"])),
+            rounds_used=row["rounds_used"],
+            coverage=(
+                json.loads(row["coverage_json"]) if row["coverage_json"] else None
+            ),
         )

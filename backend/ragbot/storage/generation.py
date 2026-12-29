@@ -43,6 +43,9 @@ class GenerationRequestRepository:
         origin: str | None,
         evidence_limit: int | None,
         model: str | None,
+        mode: str = "single_paper",
+        subquestions: Sequence[str] | None = None,
+        matrix_hash: str | None = None,
     ) -> GenerationRequestRecord:
         now = utc_now_iso()
         with self._database.connection() as conn:
@@ -52,8 +55,9 @@ class GenerationRequestRepository:
                     "client_request_id, user_message_id, assistant_message_id, "
                     "query, document_ids_json, origin, evidence_limit, status, "
                     "model, error_message, warnings_json, created_at, "
-                    "finished_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, "
-                    "'running', ?, NULL, '[]', ?, NULL)",
+                    "finished_at, mode, subquestions_json, matrix_hash) "
+                    "VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, "
+                    "'running', ?, NULL, '[]', ?, NULL, ?, ?, ?)",
                     (
                         request_id,
                         chat_id,
@@ -67,6 +71,11 @@ class GenerationRequestRepository:
                         evidence_limit,
                         model,
                         now,
+                        mode,
+                        json.dumps(list(subquestions))
+                        if subquestions is not None
+                        else None,
+                        matrix_hash,
                     ),
                 )
             row = conn.execute(
@@ -100,6 +109,8 @@ class GenerationRequestRepository:
         assistant_message_id: str | None = None,
         error_message: str | None = None,
         warnings: Sequence[str] = (),
+        rounds_used: int | None = None,
+        coverage: dict[str, object] | None = None,
     ) -> GenerationRequestRecord:
         """Move a running request to a terminal state (exactly once)."""
         if status is GenerationRequestStatus.RUNNING:
@@ -118,7 +129,9 @@ class GenerationRequestRepository:
                 conn.execute(
                     "UPDATE generation_requests SET status = ?, "
                     "assistant_message_id = COALESCE(?, assistant_message_id), "
-                    "error_message = ?, warnings_json = ?, finished_at = ? "
+                    "error_message = ?, warnings_json = ?, finished_at = ?, "
+                    "rounds_used = COALESCE(?, rounds_used), "
+                    "coverage_json = COALESCE(?, coverage_json) "
                     "WHERE id = ?",
                     (
                         status.value,
@@ -126,6 +139,8 @@ class GenerationRequestRepository:
                         error_message,
                         json.dumps(list(warnings)),
                         utc_now_iso(),
+                        rounds_used,
+                        json.dumps(coverage) if coverage is not None else None,
                         request_id,
                     ),
                 )

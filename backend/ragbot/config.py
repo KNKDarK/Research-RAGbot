@@ -128,6 +128,11 @@ class Settings:
     multi_paper_per_paper_limit: int = 4
     multi_paper_total_limit: int = 36
     multi_paper_concurrency: int = 1
+    # Phase 6B multi-paper synthesis bounds (note extraction batches
+    # and deferred-evidence rounds on top of the 6A bundle).
+    multi_paper_notes_max_papers_per_call: int = 4
+    multi_paper_max_deferred_rounds: int = 2
+    multi_paper_deferred_per_round: int = 4
     ingestion_workers: int = 1
     ingestion_lease_seconds: int = 120
     ingestion_poll_interval_seconds: float = 1.0
@@ -294,6 +299,9 @@ class Settings:
             "multi_paper_max_tasks",
             "multi_paper_per_paper_limit",
             "multi_paper_total_limit",
+            "multi_paper_notes_max_papers_per_call",
+            "multi_paper_max_deferred_rounds",
+            "multi_paper_deferred_per_round",
             "ingestion_workers",
             "ingestion_lease_seconds",
             "ingestion_max_attempts",
@@ -534,6 +542,15 @@ class Settings:
             multi_paper_per_paper_limit=get_int("RAG_MULTI_PAPER_PER_PAPER_LIMIT", 4),
             multi_paper_total_limit=get_int("RAG_MULTI_PAPER_TOTAL_LIMIT", 36),
             multi_paper_concurrency=get_int("RAG_MULTI_PAPER_CONCURRENCY", 1),
+            multi_paper_notes_max_papers_per_call=get_int(
+                "RAG_MULTI_PAPER_NOTES_MAX_PAPERS_PER_CALL", 4
+            ),
+            multi_paper_max_deferred_rounds=get_int(
+                "RAG_MULTI_PAPER_MAX_DEFERRED_ROUNDS", 2
+            ),
+            multi_paper_deferred_per_round=get_int(
+                "RAG_MULTI_PAPER_DEFERRED_PER_ROUND", 4
+            ),
             generation_timeout_seconds=get_float(
                 "RAG_GENERATION_TIMEOUT_SECONDS", 120.0
             ),

@@ -1,4 +1,4 @@
-# Backend (target v1) — Phases 1–6A
+# Backend (target v1) — Phases 1–6B
 
 Local-first FastAPI backend for the RAG research assistant. **Phase 1**
 built the foundation: typed configuration, authoritative SQLite storage
@@ -217,6 +217,9 @@ Retrieval settings (Phase 4A):
 | `RAG_MULTI_PAPER_PER_PAPER_LIMIT` | `4` | Phase 6A: default (and maximum) evidence blocks per paper. |
 | `RAG_MULTI_PAPER_TOTAL_LIMIT` | `36` | Phase 6A: maximum evidence blocks in one bundle. |
 | `RAG_MULTI_PAPER_CONCURRENCY` | `1` | Phase 6A: fan-out concurrency bound (validated 1..4; execution is sequential regardless). |
+| `RAG_MULTI_PAPER_NOTES_MAX_PAPERS_PER_CALL` | `4` | Phase 6B: maximum papers per evidence-note extraction call. |
+| `RAG_MULTI_PAPER_MAX_DEFERRED_ROUNDS` | `2` | Phase 6B: maximum deferred-evidence processing rounds after the primary notes pass. |
+| `RAG_MULTI_PAPER_DEFERRED_PER_ROUND` | `4` | Phase 6B: deferred chunks presented per paper per round. |
 | `RAG_RETRIEVAL_MAX_RESULTS` | `25` | Server-side cap on evidence items (1..100; larger requests are capped). |
 | `RAG_LLM_MODEL` | *(unset)* | Exact installed generation-model tag (`ollama list`). Never defaulted/invented/pulled; required only for chat answers. |
 | `RAG_GENERATION_TIMEOUT_SECONDS` | `120` | Generation request/stream timeout (> 0). |
@@ -709,6 +712,103 @@ pass with fake embedder/vector index and a three-paper synthetic
 fixture that exercises machinery only — no retrieval-quality
 claims). No live Ollama/Qdrant/reranker run was performed for 6A;
 skipped integration tests remain unverified, not verification.
+
+## Multi-paper answer synthesis (Phase 6B)
+
+`POST /api/v1/reasoning/answer` answers a question across an
+explicitly selected paper set by synthesising over one Phase 6A
+evidence bundle. **Multi-paper mode is triggered only by explicit
+`document_ids` selection** (2–12 papers, 6A bounds) — there is no
+separate planner/classifier LLM call and no query rewriting, which
+keeps the flow deterministic and CPU-friendly: the only model
+calls are bounded note extraction and one synthesis.
+
+```bash
+curl -N -X POST localhost:8000/api/v1/reasoning/answer \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "chat_id": "<chat-id>",
+        "query": "How do these papers disagree on calibration?",
+        "document_ids": ["<paper-id-1>", "<paper-id-2>"],
+        "subquestions": ["calibration method", "reported disagreement"],
+        "client_request_id": "<uuid>"
+      }'
+```
+
+SSE sequence (exactly one terminal event):
+
+```
+status    {stage: evidence_collecting}
+evidence  {mappings: [{label, chunk_id, document_id, ...}], coverage: {...}}
+status    {stage: notes_extracting, batch: i, total_batches: n}  (per batch)
+status    {stage: synthesizing}
+token     {text}                       (final answer only)
+done      {..., citations, invalid_labels, warnings, coverage,
+           rounds_used, deferred_unprocessed, context_truncated?}
+```
+`cancelled` / `error` are the other terminal events. Cancellation
+uses the existing `POST /api/v1/chats/{id}/cancel` endpoint (the
+same registry serves both modes). Idempotency follows Phase 4B:
+same `client_request_id` + identical payload replays the terminal
+outcome with no new model calls; different payload → `409
+client_request_id_conflict`; still running → `409
+request_in_progress`. A missing `RAG_LLM_MODEL` returns `409
+generation_not_configured` before anything is persisted; search
+and ingestion are unaffected. Generation concurrency shares the
+existing bounded slots with single-paper chat.
+
+- **One 6A collection per request.** If collection fails
+  (incomplete matrix), the request is persisted `failed` and a
+  terminal SSE `error` is emitted — synthesis never runs on a
+  partial matrix. If no paper retrieved evidence, the persisted
+  answer is exactly `Insufficient evidence in the selected
+  papers.` with zero model calls.
+- **Batched note extraction.** Papers with allocated evidence are
+  grouped (≤4 per call by default); each call returns strict
+  per-paper notes (`PAPER doc_<id>` blocks with
+  method/dataset/findings/limitations/evidence/missing) parsed
+  deterministically — malformed output, unknown labels, or
+  output-limit truncation fail the request (`notes_malformed` /
+  `notes_truncated`) rather than being repaired or silently
+  shortened. Papers with no evidence never reach the model: the
+  backend adds a deterministic `no_evidence` note so every
+  selected paper is represented. Note output is never streamed
+  and never persisted as an answer.
+- **Deferred evidence.** 6A-deferred chunks are loaded from
+  SQLite by id (no re-retrieval) and processed in bounded extra
+  rounds (default: 2 rounds × 4 chunks/paper), merged into the
+  notes deterministically. Anything left unprocessed is counted
+  (`deferred_unprocessed`) and warned about in `done` — coverage
+  is never claimed complete while deferrals remain.
+- **Synthesis + budgeting.** One final prompt carries the query,
+  facets, all papers' notes, and admitted evidence blocks under
+  the configured context cap (approximate word tokens, as in 4B):
+  note-cited blocks first, then label order; omissions are
+  recorded (`context_omitted_labels`, warning), never silent.
+  The model must compare agreements/disagreements/methods/
+  datasets/limitations, report missing information per paper,
+  and cite only supplied labels.
+- **Citations.** Only bundle `[E#]` labels validate (`E1` ≠
+  `E10`); unknown labels are reported bounded and never linked.
+  Valid citations persist with SQLite page snapshots. Validation
+  proves label→chunk mapping, not semantic support.
+- **Persistence.** Schema v5 stores `mode`, the bundle
+  `matrix_hash`, resolved subquestions, `rounds_used`, and the
+  coverage summary on the generation-request row; user message
+  first, assistant message + citations at the terminal boundary,
+  states `completed|cancelled|failed|interrupted` (startup
+  reconciliation covers orphaned multi-paper rows). Coverage in
+  the `evidence`/`done` events and stored JSON distinguishes
+  `evidence_found` / `no_evidence` / `budget_deferred` per paper
+  plus degraded-retrieval and reranker-fallback counts.
+
+Verification status: unit tests use fake generation providers
+(prompt-dispatching scripted model) with the real 6A service over
+fake embedder/vector index, plus scripted bundles for deferred/
+truncation/cancellation edge cases. A guarded live integration
+test self-skips without a reachable Ollama/Qdrant and the exact
+configured models; **no live multi-paper verification has been
+performed yet** (nothing was downloaded or pulled).
 
 Tests use temporary directories/databases and fake providers; no
 Ollama/Qdrant/GPU is required. Real-server checks are

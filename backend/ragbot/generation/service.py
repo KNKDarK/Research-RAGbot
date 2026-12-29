@@ -150,12 +150,18 @@ class EvidenceMapping:
 
 @dataclass(frozen=True)
 class StreamStatus:
-    stage: str  # accepted | generating | no_evidence | replaying
+    # accepted | generating | no_evidence | replaying | (Phase 6B)
+    # evidence_collecting | notes_extracting | synthesizing
+    stage: str
+    batch: int | None = None  # Phase 6B notes batch index (1-based)
+    total_batches: int | None = None
 
 
 @dataclass(frozen=True)
 class StreamEvidence:
     mappings: tuple[EvidenceMapping, ...]
+    # Phase 6B: per-paper coverage summary for the bundle.
+    coverage: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +182,11 @@ class StreamDone:
     degraded_retrieval: bool
     timings_ms: Mapping[str, float] = field(default_factory=dict)
     provider_info: Mapping[str, Any] = field(default_factory=dict)
+    # Phase 6B multi-paper fields (None for single-paper chats).
+    coverage: Mapping[str, Any] | None = None
+    rounds_used: int | None = None
+    deferred_unprocessed: int | None = None
+    context_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -246,6 +257,20 @@ def _bounded_message(exc: BaseException) -> str:
     return text[:300] or exc.__class__.__name__
 
 
+def validate_query_and_client_id(query: str, client_request_id: str) -> None:
+    """Shared Phase 4B/6B input validation (identical rules/messages)."""
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query must be a non-empty string")
+    if len(query) > MAX_QUERY_CHARS:
+        raise ValueError(f"query must be at most {MAX_QUERY_CHARS} characters")
+    if (
+        not isinstance(client_request_id, str)
+        or not client_request_id.strip()
+        or len(client_request_id) > _MAX_CLIENT_REQUEST_ID_CHARS
+    ):
+        raise ValueError("client_request_id must be a non-empty string <= 128 chars")
+
+
 def _canonical_document_ids(
     document_ids: Sequence[str] | None,
 ) -> tuple[str, ...] | None:
@@ -263,7 +288,17 @@ class GenerationService:
         settings: Settings,
         retrieval: RetrievalService,
         generator: GenerationProvider,
+        *,
+        slots: threading.BoundedSemaphore | None = None,
+        cancel_events: dict[str, threading.Event] | None = None,
+        cancel_lock: threading.Lock | None = None,
     ) -> None:
+        # Phase 6B sharing: the multi-paper service must draw from
+        # the same generation slots and cancellation registry as
+        # single-paper chats, or the concurrency bound/cancel
+        # endpoint would silently not apply across modes. Lifespan
+        # passes shared objects; standalone construction (tests,
+        # 4B-only callers) keeps the previous private defaults.
         self._database = database
         self._settings = settings
         self._retrieval = retrieval
@@ -271,9 +306,13 @@ class GenerationService:
         self._chats = ChatRepository(database)
         self._requests = GenerationRequestRepository(database)
         self._documents = DocumentRepository(database)
-        self._slots = threading.BoundedSemaphore(settings.generation_slots)
-        self._cancel_events: dict[str, threading.Event] = {}
-        self._cancel_lock = threading.Lock()
+        self._slots = (
+            slots
+            if slots is not None
+            else threading.BoundedSemaphore(settings.generation_slots)
+        )
+        self._cancel_events = cancel_events if cancel_events is not None else {}
+        self._cancel_lock = cancel_lock if cancel_lock is not None else threading.Lock()
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -299,18 +338,7 @@ class GenerationService:
         origin: str | DocumentOrigin | None = None,
         limit: int | None = None,
     ) -> PreparedGeneration | ReplayPrepared:
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("query must be a non-empty string")
-        if len(query) > MAX_QUERY_CHARS:
-            raise ValueError(f"query must be at most {MAX_QUERY_CHARS} characters")
-        if (
-            not isinstance(client_request_id, str)
-            or not client_request_id.strip()
-            or len(client_request_id) > _MAX_CLIENT_REQUEST_ID_CHARS
-        ):
-            raise ValueError(
-                "client_request_id must be a non-empty string <= 128 chars"
-            )
+        validate_query_and_client_id(query, client_request_id)
         if document_ids is not None:
             if len(document_ids) == 0:
                 raise ValueError(
