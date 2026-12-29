@@ -37,13 +37,13 @@ import math
 import sqlite3
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ragbot.config import Settings
 from ragbot.documents import DocumentOrigin
 from ragbot.ingestion.chunking import WordTokenTokenizer
 from ragbot.ingestion.indexing import build_components
-from ragbot.providers.base import EmbeddingProvider
+from ragbot.providers.base import EmbeddingProvider, RerankerProvider
 from ragbot.providers.ollama import EMBED_INPUT_SERIALIZATION, EMBED_NORMALIZATION
 from ragbot.providers.ollama import (
     OllamaError as OllamaProviderError,
@@ -110,6 +110,13 @@ class RetrievalDiagnostics:
     fused_candidates: int
     dense_error: str | None
     lexical_error: str | None
+    # Phase 5B reranking outcome. ``rerank_applied`` is True only
+    # when cross-encoder scores actually reordered candidates;
+    # ``rerank_error`` is set (and ``degraded`` True) whenever an
+    # enabled reranker could not be used and RRF order was kept.
+    rerank_applied: bool = False
+    rerank_candidates: int = 0
+    rerank_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -182,11 +189,13 @@ class RetrievalService:
         settings: Settings,
         embedder: EmbeddingProvider,
         vector_index: VectorIndexProvider,
+        reranker: RerankerProvider | None = None,
     ) -> None:
         self._database = database
         self._settings = settings
         self._embedder = embedder
         self._vector_index = vector_index
+        self._reranker = reranker
         self._documents = DocumentRepository(database)
         self._manifests = IndexManifestRepository(database)
 
@@ -246,12 +255,25 @@ class RetrievalService:
             document_ids=scope_ids,
             origin=origin_enum,
         )
+        # Phase 5B: optional cross-encoder reranking of the bounded
+        # top-N revalidated candidates. Scope/readiness were already
+        # revalidated above; reranking only reorders, and any failure
+        # falls back explicitly to the RRF order (degraded + error).
+        rerank_started = time.perf_counter()
+        candidates, rerank_applied, rerank_count, rerank_error = self._maybe_rerank(
+            query, candidates
+        )
+        rerank_ms = (time.perf_counter() - rerank_started) * 1000
         bundle: EvidenceBundle = build_evidence(
             candidates,
             limit=effective_limit,
             token_budget=self._settings.evidence_token_budget,
         )
-        degraded = dense_error is not None or lexical_error is not None
+        degraded = (
+            dense_error is not None
+            or lexical_error is not None
+            or rerank_error is not None
+        )
         return RetrievalResult(
             query=query,
             document_ids=tuple(scope_ids) if scope_ids is not None else None,
@@ -264,6 +286,7 @@ class RetrievalService:
             timing_ms={
                 "dense": round(dense_ms, 3),
                 "lexical": round(lexical_ms, 3),
+                "rerank": round(rerank_ms, 3),
                 "total": round((time.perf_counter() - started) * 1000, 3),
             },
             diagnostics=RetrievalDiagnostics(
@@ -273,8 +296,76 @@ class RetrievalService:
                 fused_candidates=len(fused),
                 dense_error=dense_error,
                 lexical_error=lexical_error,
+                rerank_applied=rerank_applied,
+                rerank_candidates=rerank_count,
+                rerank_error=rerank_error,
             ),
         )
+
+    # -- reranking (Phase 5B) ------------------------------------------------------
+
+    def _maybe_rerank(
+        self,
+        query: str,
+        candidates: list[CandidateInput],
+    ) -> tuple[list[CandidateInput], bool, int, str | None]:
+        """Bounded top-N cross-encoder reorder with explicit RRF fallback.
+
+        Returns ``(ordered, applied, rerank_candidates, error)``.
+        Disabled reranking is a pure no-op. Enabled reranking that
+        cannot run (no provider wired, provider unavailable, bad
+        scores, any provider exception) returns the original RRF
+        order with a bounded error so the caller marks the result
+        degraded — fallback is always explicit, never silent.
+        Ordering is deterministic: ``(-score, RRF index, chunk_id)``;
+        candidates beyond the top-N keep their RRF tail order.
+        """
+        if not self._settings.reranker_enabled:
+            return candidates, False, 0, None
+        if not candidates:
+            return candidates, False, 0, None
+        if self._reranker is None:
+            return (
+                candidates,
+                False,
+                0,
+                "reranking is enabled but no reranker is configured; keeping RRF order",
+            )
+        top_n = min(self._settings.rerank_candidates, len(candidates))
+        head = candidates[:top_n]
+        tail = candidates[top_n:]
+        try:
+            if not self._reranker.is_available():
+                return (
+                    candidates,
+                    False,
+                    0,
+                    (
+                        "reranker is unavailable (local cross-encoder runtime "
+                        "not installed); keeping RRF order"
+                    ),
+                )
+            raw_scores = self._reranker.score(
+                query, [candidate.chunk.text for candidate in head]
+            )
+            scores = [float(value) for value in raw_scores]
+            if len(scores) != len(head) or any(
+                not math.isfinite(score) for score in scores
+            ):
+                return (
+                    candidates,
+                    False,
+                    0,
+                    "reranker returned malformed scores; keeping RRF order",
+                )
+        except Exception as exc:  # noqa: BLE001 - explicit fallback, bounded error
+            return candidates, False, 0, _bounded_error(exc)
+        order = sorted(
+            range(len(head)),
+            key=lambda index: (-scores[index], index, head[index].chunk.id),
+        )
+        reranked = [replace(head[index], rerank_score=scores[index]) for index in order]
+        return reranked + tail, True, top_n, None
 
     # -- validation ---------------------------------------------------------------
 

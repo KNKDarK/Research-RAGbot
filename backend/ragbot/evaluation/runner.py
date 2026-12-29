@@ -116,8 +116,15 @@ def canonical_dataset_hash(dataset_dict: Mapping[str, Any]) -> str:
 
 
 def retrieval_config_from_settings(settings: Settings) -> dict[str, Any]:
-    """The retrieval-relevant slice of settings, for report records."""
-    return {
+    """The retrieval-relevant slice of settings, for report records.
+
+    Reranking keys are recorded only when reranking is enabled:
+    their absence means disabled (or a pre-5B report), which keeps
+    baseline comparison honest — an enabled run differs visibly
+    from a disabled/legacy one, while two disabled runs compare
+    equal exactly as before Phase 5B.
+    """
+    config: dict[str, Any] = {
         "dense_candidate_count": settings.dense_candidates,
         "lexical_candidate_count": settings.lexical_candidates,
         "rrf_rank_constant": settings.rrf_rank_constant,
@@ -128,6 +135,16 @@ def retrieval_config_from_settings(settings: Settings) -> dict[str, Any]:
         "child_chunk_overlap": settings.child_chunk_overlap,
         "parent_target_size": settings.parent_target_size,
     }
+    if settings.reranker_enabled:
+        config.update(
+            {
+                "reranking_enabled": True,
+                "reranker_model": settings.reranker_model,
+                "rerank_candidates": settings.rerank_candidates,
+                "rerank_batch_size": settings.rerank_batch_size,
+            }
+        )
+    return config
 
 
 def _bound(
@@ -283,6 +300,13 @@ def _run_one(
                     if diagnostics.lexical_error
                     else None
                 ),
+                "rerank_applied": diagnostics.rerank_applied,
+                "rerank_candidates": diagnostics.rerank_candidates,
+                "rerank_error": (
+                    _bound(diagnostics.rerank_error, scrub=scrub)
+                    if diagnostics.rerank_error
+                    else None
+                ),
             },
             "latency_ms": latency_ms,
         }
@@ -300,6 +324,8 @@ def _run_one(
         truncated=result.truncated,
         degraded=diagnostics.degraded,
         parent_expanded_count=parent_expanded,
+        rerank_applied=diagnostics.rerank_applied,
+        rerank_error=diagnostics.rerank_error,
     )
     return entry, outcome
 

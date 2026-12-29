@@ -79,7 +79,12 @@ class Settings:
     llm_model: str | None = None
     embed_model: str = "bge-m3"
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
-    reranker_enabled: bool = True
+    # Phase 5B: reranking is opt-in (conservative default OFF). The
+    # pre-5B default True was inert (nothing consumed the flag);
+    # enabling it by default would degrade every search on machines
+    # without the local cross-encoder runtime/model.
+    reranker_enabled: bool = False
+    rerank_batch_size: int = 16
     runtime_provider: str = "ollama"
     execution_mode: ExecutionMode = ExecutionMode.AUTO
     environment: str = "development"
@@ -263,7 +268,11 @@ class Settings:
                 "retrieval_max_results must be <= 100 (conservative server cap), "
                 f"got {self.retrieval_max_results}"
             )
-        for field_name in ("embedding_batch_size", "qdrant_upsert_batch_size"):
+        for field_name in (
+            "embedding_batch_size",
+            "qdrant_upsert_batch_size",
+            "rerank_batch_size",
+        ):
             batch = getattr(self, field_name)
             _require_positive(field_name, batch)
             if batch > 1024:
@@ -447,7 +456,8 @@ class Settings:
                 get_str("RAG_RERANKER_MODEL", "BAAI/bge-reranker-v2-m3")
                 or "BAAI/bge-reranker-v2-m3"
             ),
-            reranker_enabled=get_bool("RAG_RERANKER_ENABLED", True),
+            reranker_enabled=get_bool("RAG_RERANKER_ENABLED", False),
+            rerank_batch_size=get_int("RAG_RERANK_BATCH_SIZE", 16),
             runtime_provider=get_str("RAG_RUNTIME_PROVIDER", "ollama") or "ollama",
             execution_mode=execution_mode,
             environment=get_str("RAG_ENV", "development") or "development",

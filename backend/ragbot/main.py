@@ -38,6 +38,7 @@ from ragbot.config import Settings
 from ragbot.generation.service import GenerationService
 from ragbot.providers.ollama import OllamaClient
 from ragbot.providers.qdrant import QdrantVectorIndex
+from ragbot.providers.reranking import LocalCrossEncoderReranker
 from ragbot.retrieval.service import RetrievalService
 from ragbot.storage.database import Database
 
@@ -89,11 +90,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime_dir=settings.resolved_runtime_dir,
     )
     app.state.database = database
+    reranker = (
+        LocalCrossEncoderReranker(
+            settings.reranker_model,
+            batch_size=settings.rerank_batch_size,
+        )
+        if settings.reranker_enabled
+        else None
+    )
     retrieval_service = RetrievalService(
         database,
         settings,
         OllamaClient(settings, timeout=settings.embedding_timeout_seconds),
         QdrantVectorIndex(settings, timeout=settings.qdrant_timeout_seconds),
+        reranker=reranker,
     )
     app.state.retrieval_service = retrieval_service
     generation_service = GenerationService(

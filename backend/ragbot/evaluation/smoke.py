@@ -42,6 +42,7 @@ from ragbot.ingestion.import_service import DocumentImportService
 from ragbot.ingestion.indexing import IndexingService
 from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import IngestionWorker
+from ragbot.providers.base import RerankerProvider
 from ragbot.providers.ollama import OllamaUnavailable
 from ragbot.providers.qdrant import (
     CollectionInfo,
@@ -59,6 +60,7 @@ __all__ = [
     "SMOKE_CORPUS_ID",
     "SmokeEmbedder",
     "SmokeFixture",
+    "SmokeReranker",
     "SmokeVectorIndex",
     "build_smoke_fixture",
     "smoke_documents",
@@ -236,6 +238,33 @@ class SmokeVectorIndex:
         self._collections.pop(collection_name, None)
 
 
+class SmokeReranker:
+    """Deterministic fake cross-encoder for A/B smoke runs (Phase 5B).
+
+    Scores by query-token overlap normalised by text length. This
+    is a *fake* stand-in for harness mechanics (ordering changes,
+    diagnostics, fallback paths) — it is not a cross-encoder and
+    its A/B deltas say nothing about real reranking quality.
+    """
+
+    def __init__(self, *, available: bool = True) -> None:
+        self.available = available
+        self.calls: list[tuple[str, list[str]]] = []
+
+    def is_available(self) -> bool:
+        return self.available
+
+    def score(self, query: str, texts: Sequence[str]) -> list[float]:
+        self.calls.append((query, list(texts)))
+        query_tokens = set(_TOKEN_RE.findall(query.lower()))
+        scores: list[float] = []
+        for text in texts:
+            tokens = _TOKEN_RE.findall(text.lower())
+            overlap = len(query_tokens & set(tokens))
+            scores.append(overlap / math.sqrt(max(1, len(tokens))))
+        return scores
+
+
 # ---------------------------------------------------------------------------
 # Corpus content: unique lead sentences + deterministic topic filler.
 # Distinguishing tokens appear in exactly one lead sentence per document.
@@ -401,6 +430,9 @@ class SmokeFixture:
     content_hash: str
     document_ids: dict[str, str]
     chunk_ids: dict[str, list[str]]
+    embedder: SmokeEmbedder
+    vector_index: SmokeVectorIndex
+    reranker: RerankerProvider | None
 
 
 @contextmanager
@@ -431,7 +463,7 @@ def _find_chunk(chunks: Iterable[Any], token: str) -> str:
     return matches[0]
 
 
-def build_smoke_fixture(root: str | Path) -> SmokeFixture:
+def build_smoke_fixture(root: str | Path, *, rerank: bool = False) -> SmokeFixture:
     """Build the smoke corpus in ``root`` and its labelled dataset."""
     root_path = Path(root)
     root_path.mkdir(parents=True, exist_ok=True)
@@ -443,6 +475,7 @@ def build_smoke_fixture(root: str | Path) -> SmokeFixture:
         child_chunk_size=150,
         child_chunk_overlap=30,
         parent_target_size=450,
+        reranker_enabled=rerank,
     )
     database = Database(settings.resolved_database_path)
     database.initialize(
@@ -617,11 +650,21 @@ def build_smoke_fixture(root: str | Path) -> SmokeFixture:
     if active is None:  # pragma: no cover - fixture invariant
         raise AssertionError("smoke fixture bug: no active index after build")
 
+    reranker: RerankerProvider | None = SmokeReranker() if rerank else None
     return SmokeFixture(
         root=root_path,
         settings=settings,
         database=database,
-        service=RetrievalService(database, settings, embedder, vector_index),
+        service=RetrievalService(
+            database,
+            settings,
+            embedder,
+            vector_index,
+            reranker=reranker,
+        ),
+        embedder=embedder,
+        vector_index=vector_index,
+        reranker=reranker,
         dataset=dataset,
         dataset_dict=dataset_dict,
         content_hash=canonical_dataset_hash(dataset_dict),

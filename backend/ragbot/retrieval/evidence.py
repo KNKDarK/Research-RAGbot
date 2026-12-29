@@ -59,6 +59,9 @@ class CandidateInput:
     lexical_rank: int | None
     lexical_score: float | None
     rrf_score: float
+    # Phase 5B: cross-encoder score when reranking reordered this
+    # candidate; None when reranking did not apply (RRF order kept).
+    rerank_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +88,7 @@ class EvidenceItem:
     lexical_score: float | None
     rrf_score: float
     estimated_tokens: int
+    rerank_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +195,7 @@ def build_evidence(
                 lexical_score=candidate.lexical_score,
                 rrf_score=candidate.rrf_score,
                 estimated_tokens=estimated,
+                rerank_score=candidate.rerank_score,
             )
         )
 

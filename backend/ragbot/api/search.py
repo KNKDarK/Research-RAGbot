@@ -79,6 +79,7 @@ class EvidenceResponse(BaseModel):
     lexical_score: float | None
     rrf_score: float
     estimated_tokens: int
+    rerank_score: float | None = None
 
 
 class SearchResponse(BaseModel):
@@ -97,6 +98,9 @@ class SearchResponse(BaseModel):
     dense_candidates: int
     lexical_candidates: int
     fused_candidates: int
+    rerank_applied: bool = False
+    rerank_candidates: int = 0
+    rerank_error: str | None = None
 
 
 def get_retrieval_service(request: Request) -> RetrievalService:
@@ -132,6 +136,7 @@ def _evidence_response(item: EvidenceItem) -> EvidenceResponse:
         lexical_score=item.lexical_score,
         rrf_score=item.rrf_score,
         estimated_tokens=item.estimated_tokens,
+        rerank_score=item.rerank_score,
     )
 
 
@@ -194,4 +199,7 @@ def search(
         dense_candidates=diagnostics.dense_candidates,
         lexical_candidates=diagnostics.lexical_candidates,
         fused_candidates=diagnostics.fused_candidates,
+        rerank_applied=diagnostics.rerank_applied,
+        rerank_candidates=diagnostics.rerank_candidates,
+        rerank_error=diagnostics.rerank_error,
     )

@@ -62,6 +62,8 @@ class QueryOutcome:
     truncated: bool
     degraded: bool
     parent_expanded_count: int
+    rerank_applied: bool = False
+    rerank_error: str | None = None
 
 
 def dedupe_preserving_order(ids: Sequence[str]) -> list[str]:
@@ -136,6 +138,10 @@ def aggregate_outcomes(outcomes: Sequence[QueryOutcome]) -> dict:
         "document_eligible_query_count": len(document_eligible),
         "parent_expanded_evidence_count": sum(
             o.parent_expanded_count for o in evaluated
+        ),
+        "rerank_applied_query_count": sum(1 for o in evaluated if o.rerank_applied),
+        "rerank_fallback_query_count": sum(
+            1 for o in evaluated if o.rerank_error is not None
         ),
     }
 

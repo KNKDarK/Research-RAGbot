@@ -47,6 +47,21 @@ class GenerationChunk:
 
 
 @runtime_checkable
+class RerankerProvider(Protocol):
+    """Scores (query, text) pairs for reranking; higher is better.
+
+    Implementations must return exactly one finite float per input
+    text, in input order. Availability checks must be cheap and
+    side-effect free (no model downloads). Failures raise the
+    implementation's reranker errors; callers fall back gracefully.
+    """
+
+    def is_available(self) -> bool: ...
+
+    def score(self, query: str, texts: Sequence[str]) -> list[float]: ...
+
+
+@runtime_checkable
 class GenerationProvider(Protocol):
     """Produces a single completion for a prompt (non-streaming)."""
 

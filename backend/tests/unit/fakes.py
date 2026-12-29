@@ -261,6 +261,48 @@ class FakeVectorIndex:
         self.aliases[alias_name] = collection_name
 
 
+class FakeReranker:
+    """RerankerProvider double (Phase 5B) with scripted scores/failures.
+
+    ``scores`` maps a text marker to the score returned for texts
+    containing it (default 0.0); ``score_fn`` overrides entirely.
+    Records every call so tests can assert bounded top-N behaviour
+    and that disabled reranking never calls the provider.
+    """
+
+    def __init__(
+        self,
+        *,
+        available: bool = True,
+        scores: dict[str, float] | None = None,
+        score_fn: Any = None,
+        fail_with: BaseException | None = None,
+    ) -> None:
+        self.available = available
+        self._scores = scores or {}
+        self._score_fn = score_fn
+        self._fail_with = fail_with
+        self.calls: list[tuple[str, list[str]]] = []
+
+    def is_available(self) -> bool:
+        return self.available
+
+    def score(self, query: str, texts: Sequence[str]) -> list[float]:
+        self.calls.append((query, list(texts)))
+        if self._fail_with is not None:
+            raise self._fail_with
+        if self._score_fn is not None:
+            return [float(self._score_fn(query, text)) for text in texts]
+        results: list[float] = []
+        for text in texts:
+            value = 0.0
+            for marker, score in self._scores.items():
+                if marker in text:
+                    value = score
+            results.append(value)
+        return results
+
+
 class FakeGenerationProvider:
     """GenerationProvider double with a scripted fragment sequence.
 

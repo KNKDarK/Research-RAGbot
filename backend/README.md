@@ -1,4 +1,4 @@
-# Backend (target v1) — Phases 1–5A
+# Backend (target v1) — Phases 1–5B
 
 Local-first FastAPI backend for the RAG research assistant. **Phase 1**
 built the foundation: typed configuration, authoritative SQLite storage
@@ -29,9 +29,11 @@ called and a deterministic insufficient-evidence answer is stored.
 **Phase 5A adds a reproducible retrieval evaluation harness**
 (versioned datasets, deterministic hit/recall/MRR metrics, JSON
 reports, baseline comparison) measuring the Phase 4A pipeline
-unchanged — evaluation deliberately precedes any reranker work.
+unchanged. **Phase 5B adds optional local cross-encoder
+reranking** (off by default, CPU-bounded top-N, explicit RRF
+fallback on any failure) with A/B evaluation against 5A baselines.
 
-Explicitly **not yet** (later roadmap phases): reranking, query
+Explicitly **not yet** (later roadmap phases): query
 rewriting/follow-up handling (questions are answered standalone
 against persistent history), chat streaming beyond SSE, React/Tauri
 UI, multi-paper reasoning, and GPU adaptation. `RAG_LLM_MODEL` is
@@ -202,6 +204,10 @@ Retrieval settings (Phase 4A):
 | `RAG_FINAL_EVIDENCE_BLOCKS` | `6` | Default evidence items per search. |
 | `RAG_EVIDENCE_TOKEN_BUDGET` | `4500` | Word-token budget for evidence text (approximation — see below). |
 | `RAG_RRF_RANK_CONSTANT` | `60` | Reciprocal-rank fusion constant k (must be > 0). |
+| `RAG_RERANKER_ENABLED` | `false` | Phase 5B: opt-in cross-encoder reranking (needs optional `sentence-transformers`); failures fall back to RRF with degraded diagnostics. |
+| `RAG_RERANKER_MODEL` | `BAAI/bge-reranker-v2-m3` | Local cross-encoder model id (loaded lazily on first use when enabled). |
+| `RAG_RERANK_CANDIDATES` | `20` | Phase 5B: bounded top-N revalidated candidates reranked per search (> 0). |
+| `RAG_RERANK_BATCH_SIZE` | `16` | Phase 5B: cross-encoder scoring batch size (1..1024). |
 | `RAG_RETRIEVAL_MAX_RESULTS` | `25` | Server-side cap on evidence items (1..100; larger requests are capped). |
 | `RAG_LLM_MODEL` | *(unset)* | Exact installed generation-model tag (`ollama list`). Never defaulted/invented/pulled; required only for chat answers. |
 | `RAG_GENERATION_TIMEOUT_SECONDS` | `120` | Generation request/stream timeout (> 0). |
@@ -500,6 +506,77 @@ In this sandbox no Ollama/Qdrant servers were reachable: fakes-mode
 results are verified, closed-port `live` honesty is verified, and
 real-server retrieval quality remains **unverified** (integration
 skips are not verification).
+
+## Optional reranking (Phase 5B)
+
+When enabled, retrieval gains one bounded stage — everything before
+and after it is unchanged Phase 4A behaviour:
+
+```
+dense + lexical legs → RRF fusion → SQLite scope/readiness
+revalidation → top-N (RAG_RERANK_CANDIDATES) → local cross-encoder
+scores → deterministic reorder (-score, RRF order, chunk_id)
+→ tail keeps RRF order → parent-aware evidence (unchanged)
+```
+
+Semantics and safety:
+
+- **Off by default.** `RAG_RERANKER_ENABLED=false` is the default:
+  searches are byte-identical to Phase 4A/5A behaviour and the
+  reranker is never called. (The pre-5B flag default was inert;
+  making it live-by-default would have degraded every search on
+  machines without the model.)
+- **Local + conservative CPU.** Scoring is synchronous, chunked by
+  `RAG_RERANK_BATCH_SIZE`, over at most `RAG_RERANK_CANDIDATES`
+  child-chunk texts per search. No GPU code paths.
+- **Explicit RRF fallback.** Any failure — provider not wired,
+  runtime unavailable, provider exception, malformed/non-finite
+  scores — keeps the exact RRF order, sets `degraded=true`, and
+  records `rerank_error` (bounded). Reranking can reorder but can
+  never broaden scope, resurrect stale chunks, or break search.
+- **Diagnostics everywhere.** Search responses and evaluation
+  reports carry `rerank_applied`, `rerank_candidates`,
+  `rerank_error`, per-evidence `rerank_score` (null when not
+  applied), and a `rerank` timing entry. Readiness gains a
+  `reranking` capability (`not_configured` / `ready` /
+  `unavailable`) that never gates overall readiness.
+- **Lazy model load.** The provider checks only whether the
+  optional `sentence-transformers` package is importable;
+  deploying it is your explicit choice, e.g.
+  `pip install sentence-transformers` — no code path here installs
+  or downloads anything, and startup/construction never load the
+  model. When you enable reranking, the library may fetch the
+  configured model on first use on *your* machine.
+
+A/B evaluation (Phase 5A harness): run the same dataset with
+reranking off and on, then compare. The comparison verdict will be
+**incomparable by design** (config differs — the diff is printed
+prominently) with per-metric deltas and per-query
+improved/regressed lists for inspection; read the deltas as an A/B
+result, not as a like-for-like regression verdict.
+
+```bash
+# Baseline (reranking off — the default):
+uv run python -m ragbot.evaluate --mode live --allow-live \
+  --dataset eval/my-dataset.json --output artifacts/baseline.json
+
+# A/B run (reranking on) + comparison:
+RAG_RERANKER_ENABLED=true uv run python -m ragbot.evaluate --mode live --allow-live \
+  --dataset eval/my-dataset.json --output artifacts/reranked.json
+uv run python -m ragbot.evaluate compare --baseline artifacts/baseline.json \
+  --current artifacts/reranked.json --output artifacts/ab.json
+
+# Sandbox-safe A/B without any services (deterministic FAKE reranker;
+# mechanics/diagnostics only, not quality evidence):
+uv run python -m ragbot.evaluate --output artifacts/ab-off.json
+uv run python -m ragbot.evaluate --rerank --output artifacts/ab-on.json
+```
+
+Limitations: the real local cross-encoder path is **unverified**
+in the sandbox (no `sentence-transformers`, no model, no
+downloads); unit/integration tests use scripted fakes. Reranking
+scores child-chunk text only; parent expansion still happens
+afterwards in evidence construction, unchanged.
 
 ## Tests and checks
 

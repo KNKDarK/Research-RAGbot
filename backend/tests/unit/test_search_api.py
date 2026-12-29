@@ -95,7 +95,12 @@ def test_search_happy_path_shape(seeded) -> None:  # type: ignore[no-untyped-def
     assert body["lexical_error"] is None
     assert body["limit_applied"] == 6
     assert body["truncated"] is False
-    assert set(body["timing_ms"]) == {"dense", "lexical", "total"}
+    # Phase 5B: additive rerank timing/diagnostic fields (disabled by
+    # default, so False/0/None here); timing always carries "rerank".
+    assert set(body["timing_ms"]) == {"dense", "lexical", "rerank", "total"}
+    assert body["rerank_applied"] is False
+    assert body["rerank_candidates"] == 0
+    assert body["rerank_error"] is None
     item = body["evidence"][0]
     assert item["label"] == "E1"
     assert item["document_id"] == document_id
@@ -103,6 +108,7 @@ def test_search_happy_path_shape(seeded) -> None:  # type: ignore[no-untyped-def
     assert item["origin"] == "uploaded"
     assert item["chunk_id"]
     assert item["rrf_score"] > 0
+    assert item["rerank_score"] is None
     assert item["text"]
 
 

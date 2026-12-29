@@ -72,6 +72,7 @@ from ragbot.evaluation.smoke import (
 )
 from ragbot.providers.ollama import OllamaClient
 from ragbot.providers.qdrant import QdrantVectorIndex
+from ragbot.providers.reranking import LocalCrossEncoderReranker
 from ragbot.retrieval.service import RetrievalError, RetrievalService
 from ragbot.storage.catalog import IndexManifestRepository
 from ragbot.storage.database import Database
@@ -197,6 +198,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="explicit opt-in required for sqlite/live modes",
     )
+    run.add_argument(
+        "--rerank",
+        action="store_true",
+        help="fakes mode only: enable the deterministic fake reranker "
+        "for A/B runs (for sqlite/live set RAG_RERANKER_ENABLED=true)",
+    )
     run.add_argument("--baseline", help="previous report JSON to compare against")
     run.add_argument(
         "--comparison-output", help="where to write the comparison (with --baseline)"
@@ -281,7 +288,7 @@ def _resolve_execution(
                 "for a file dataset, or --emit-dataset to inspect it)"
             )
         fixture_root = Path(tempfile.mkdtemp(prefix="ragbot-eval-smoke-"))
-        fixture = build_smoke_fixture(fixture_root)
+        fixture = build_smoke_fixture(fixture_root, rerank=args.rerank)
         if args.emit_dataset:
             _write_json(args.emit_dataset, fixture.dataset_dict)
         settings = fixture.settings
@@ -365,7 +372,17 @@ def _resolve_execution(
     if active_index is not None and embedding.get("dimension") is None:
         embedding["dimension"] = active_index.get("vector_dimension")
 
-    service = RetrievalService(database, settings, embedder, vector_index)
+    reranker = (
+        LocalCrossEncoderReranker(
+            settings.reranker_model,
+            batch_size=settings.rerank_batch_size,
+        )
+        if settings.reranker_enabled
+        else None
+    )
+    service = RetrievalService(
+        database, settings, embedder, vector_index, reranker=reranker
+    )
     return _ResolvedExecution(
         dataset=dataset,
         service=service,
@@ -378,6 +395,11 @@ def _resolve_execution(
 
 
 def _run_evaluate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.rerank and args.mode != "fakes":
+        parser.error(
+            "--rerank is only valid with --mode fakes; for sqlite/live "
+            "set RAG_RERANKER_ENABLED=true in the environment"
+        )
     thresholds = _parse_thresholds(parser, args.threshold)
     if args.baseline and not args.comparison_output:
         parser.error("--comparison-output is required with --baseline")

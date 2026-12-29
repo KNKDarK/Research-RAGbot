@@ -32,6 +32,7 @@ from ragbot.config import Settings
 from ragbot.ingestion.indexing import build_components
 from ragbot.providers.ollama import OllamaClient, OllamaError
 from ragbot.providers.qdrant import QdrantError, QdrantVectorIndex
+from ragbot.providers.reranking import LocalCrossEncoderReranker
 from ragbot.storage.catalog import IndexManifestRepository
 from ragbot.storage.database import fts5_available
 from ragbot.storage.records import IndexManifestStatus
@@ -182,6 +183,39 @@ def _generation_capability(settings: Settings) -> DependencyStatus:
     return DependencyStatus(status="ready", detail=f"model {model!r} installed locally")
 
 
+def _reranking_capability(settings: Settings) -> DependencyStatus:
+    """Reranking capability (Phase 5B); never gates overall readiness.
+
+    Disabled reranking reports ``not_configured``. Enabled
+    reranking probes only whether the optional local runtime
+    package is importable — never loads or downloads the model.
+    """
+    if not settings.reranker_enabled:
+        return DependencyStatus(
+            status="not_configured",
+            detail=(
+                "RAG_RERANKER_ENABLED is false; retrieval uses RRF "
+                "order only and is unaffected"
+            ),
+        )
+    probe = LocalCrossEncoderReranker(settings.reranker_model)
+    if not probe.is_available():
+        return DependencyStatus(
+            status="unavailable",
+            detail=(
+                "local cross-encoder runtime (sentence-transformers) "
+                "is not installed; retrieval falls back to RRF order"
+            ),
+        )
+    return DependencyStatus(
+        status="ready",
+        detail=(
+            f"local cross-encoder runtime available for model "
+            f"{settings.reranker_model!r} (loads lazily on first use)"
+        ),
+    )
+
+
 def _retrieval_capability(request: Request) -> DependencyStatus:
     """FTS5 lexical capability (Phase 4A); dense needs the index too."""
     database: Any = getattr(request.app.state, "database", None)
@@ -214,6 +248,7 @@ def readiness(request: Request) -> JSONResponse:
                 "index": DependencyStatus(status="not_initialized"),
                 "retrieval": DependencyStatus(status="not_initialized"),
                 "generation": DependencyStatus(status="not_initialized"),
+                "reranking": DependencyStatus(status="not_initialized"),
             },
         )
         return JSONResponse(status_code=503, content=body.model_dump())
@@ -238,6 +273,7 @@ def readiness(request: Request) -> JSONResponse:
             ),
             "retrieval": _retrieval_capability(request),
             "generation": _generation_capability(settings),
+            "reranking": _reranking_capability(settings),
         },
     )
     return JSONResponse(
