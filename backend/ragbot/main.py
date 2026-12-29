@@ -32,6 +32,7 @@ from ragbot.api.chats import router as chats_router
 from ragbot.api.documents import router as documents_router
 from ragbot.api.health import router as health_router
 from ragbot.api.indexing import router as indexing_router
+from ragbot.api.reasoning import router as reasoning_router
 from ragbot.api.search import SearchApiError
 from ragbot.api.search import router as search_router
 from ragbot.config import Settings
@@ -39,6 +40,10 @@ from ragbot.generation.service import GenerationService
 from ragbot.providers.ollama import OllamaClient
 from ragbot.providers.qdrant import QdrantVectorIndex
 from ragbot.providers.reranking import LocalCrossEncoderReranker
+from ragbot.reasoning.evidence import (
+    EvidenceCollectionError,
+    MultiPaperEvidenceService,
+)
 from ragbot.retrieval.service import RetrievalService
 from ragbot.storage.database import Database
 
@@ -108,6 +113,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         reranker=reranker,
     )
     app.state.retrieval_service = retrieval_service
+    app.state.multi_paper_evidence_service = MultiPaperEvidenceService(
+        database, settings, retrieval_service
+    )
     generation_service = GenerationService(
         database,
         settings,
@@ -135,6 +143,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.ready = False
         app.state.generation_service = None
         app.state.retrieval_service = None
+        app.state.multi_paper_evidence_service = None
         app.state.database = None
         database.close()
         logger.info("backend stopped")
@@ -153,6 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = resolved
     app.state.database = None
     app.state.retrieval_service = None
+    app.state.multi_paper_evidence_service = None
     app.state.generation_service = None
     app.state.ready = False
 
@@ -198,6 +208,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             content=_error_body(exc.code, exc.message, details=details),
         )
 
+    @app.exception_handler(EvidenceCollectionError)
+    async def evidence_collection_error_handler(
+        request: Request, exc: EvidenceCollectionError
+    ) -> JSONResponse:
+        details: dict[str, Any] = {}
+        if exc.hint:
+            details["hint"] = exc.hint
+        if exc.papers is not None:
+            details["papers"] = [paper.model_dump() for paper in exc.papers]
+        if exc.per_paper_errors is not None:
+            details["per_paper_errors"] = [
+                error.model_dump() for error in exc.per_paper_errors
+            ]
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_error_body(exc.code, exc.message, details=details or None),
+        )
+
     @app.exception_handler(SearchApiError)
     async def search_api_error_handler(
         request: Request, exc: SearchApiError
@@ -223,6 +251,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(indexing_router)
     app.include_router(search_router)
     app.include_router(chats_router)
+    app.include_router(reasoning_router)
     return app
 
 

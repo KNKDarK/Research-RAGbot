@@ -1,4 +1,4 @@
-# Backend (target v1) — Phases 1–5B
+# Backend (target v1) — Phases 1–6A
 
 Local-first FastAPI backend for the RAG research assistant. **Phase 1**
 built the foundation: typed configuration, authoritative SQLite storage
@@ -210,6 +210,13 @@ Retrieval settings (Phase 4A):
 | `RAG_RERANK_BATCH_SIZE` | `4` | Phase 5B: cross-encoder scoring batch size (1..1024). |
 | `RAG_RERANK_CONCURRENCY` | `1` | Phase 5B: max concurrent model invocations (1..4; default fully serialised CPU inference). |
 | `RAG_RERANKER_MODEL_PATH` | *(unset)* | Phase 5B hardening: explicit local model directory (offline snapshot). Required for enabled reranking to be available; never record/expose it in reports. |
+| `RAG_MULTI_PAPER_MIN_PAPERS` | `2` | Phase 6A: minimum explicitly selected papers per evidence request. |
+| `RAG_MULTI_PAPER_MAX_PAPERS` | `12` | Phase 6A: maximum explicitly selected papers per evidence request. |
+| `RAG_MULTI_PAPER_MAX_SUBQUESTIONS` | `3` | Phase 6A: maximum caller-supplied subquestion facets per request. |
+| `RAG_MULTI_PAPER_MAX_TASKS` | `36` | Phase 6A: maximum paper × facet retrieval tasks per request. |
+| `RAG_MULTI_PAPER_PER_PAPER_LIMIT` | `4` | Phase 6A: default (and maximum) evidence blocks per paper. |
+| `RAG_MULTI_PAPER_TOTAL_LIMIT` | `36` | Phase 6A: maximum evidence blocks in one bundle. |
+| `RAG_MULTI_PAPER_CONCURRENCY` | `1` | Phase 6A: fan-out concurrency bound (validated 1..4; execution is sequential regardless). |
 | `RAG_RETRIEVAL_MAX_RESULTS` | `25` | Server-side cap on evidence items (1..100; larger requests are capped). |
 | `RAG_LLM_MODEL` | *(unset)* | Exact installed generation-model tag (`ollama list`). Never defaulted/invented/pulled; required only for chat answers. |
 | `RAG_GENERATION_TIMEOUT_SECONDS` | `120` | Generation request/stream timeout (> 0). |
@@ -624,6 +631,84 @@ child-chunk text only; parent expansion still happens afterwards
 in evidence construction, unchanged.
 
 ## Tests and checks
+
+## Multi-paper evidence collection (Phase 6A)
+
+`POST /api/v1/reasoning/evidence` collects a bounded, labelled
+evidence bundle across an **explicitly selected** paper set. It is
+read-only and generates nothing: no LLM calls, no chats, no
+generation requests. Multi-paper answer synthesis is a later phase
+(6B+); 6A deliberately stops at structured evidence.
+
+```bash
+curl -X POST localhost:8000/api/v1/reasoning/evidence \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "query": "How does context length affect recall?",
+        "document_ids": ["<paper-id-1>", "<paper-id-2>"],
+        "subquestions": ["context length", "recall degradation"],
+        "per_paper_limit": 4
+      }'
+```
+
+- **Explicit selection only.** `document_ids` is required, ordered,
+  and never empty (2–12 papers; caller order is the canonical
+  order). There is no whole-library mode — an empty selection is a
+  validation error, and duplicates are rejected. Unknown fields
+  (model/candidate/collection overrides) are rejected; no
+  `RAG_LLM_MODEL` is required.
+- **Facets without rewriting.** Optional `subquestions` (max 3,
+  distinct after normalization) are used verbatim; when absent the
+  original `query` is the single facet. At most 36 paper × facet
+  tasks run per request.
+- **Prevalidation before retrieval.** Every paper must exist, be
+  `ready`, match the active index version, and have retrievable
+  child chunks in it — checked against authoritative SQLite.
+  Failures return `422 invalid_selection` with bounded per-paper
+  statuses (`ok`/`not_found`/`not_ready`/`stale_index`/
+  `no_chunks`) and no retrieval runs; no active index returns
+  `503 index_unavailable`. Nothing is silently omitted or mutated.
+- **Sequential scoped fan-out.** The existing hybrid
+  `RetrievalService` runs once per (paper, facet) with that single
+  paper as scope (dense+lexical+RRF, configured reranker unchanged,
+  CPU-only, concurrency 1). Hits are revalidated against SQLite;
+  per-paper results are deduplicated by `chunk_id` keeping all
+  facet associations. Evidence is never merged across papers.
+- **Fair round-robin budgeting.** Depth 0 allocates each paper's
+  best remaining block in canonical order, then depth 1, etc.,
+  within the per-paper (default 4) and total (default 36) limits.
+  Scores from separately scoped searches are never compared across
+  papers. Candidates that do not fit are listed in `deferred`
+  (`chunk_id`, `document_id`, `facet_indices`, `reason:
+  "not_allocated"`) and the bundle is marked `truncated` — deferred
+  evidence stays visible for a later synthesis stage instead of
+  being dropped silently.
+- **Bundle labels.** `E1…En` are assigned only after allocation
+  (canonical paper order, then allocated order), are deterministic
+  across identical requests, and map explicitly to
+  `chunk_id → document_id`. They are response-scoped only — never
+  persisted and not chat citations.
+- **Coverage semantics.** Per facet and per paper:
+  `evidence_found`, `no_evidence` ("none retrieved by this
+  configuration", never "the paper lacks the answer"),
+  `retrieval_error`, and `budget_deferred` (paper had candidates
+  but the budget allocated none). Retrieval errors are **never**
+  reported as `no_evidence`: facet infrastructure failures fail the
+  whole request (`409 rebuild_required` / `503 index_unavailable`
+  / `503 retrieval_unavailable`) with bounded per-paper errors, so
+  a returned bundle always has `summary.complete: true`;
+  `truncated` separately flags budget deferral. Degradation and
+  reranker fallback (RRF order kept) are preserved alongside
+  evidence and counted distinctly. An eligible-but-empty collection
+  returns a complete empty matrix with every paper `no_evidence`.
+  The bundle never claims to contain all relevant evidence.
+
+Verification status: unit tests use fake providers, a scripted
+retrieval stub, and temporary SQLite (including a real-service
+pass with fake embedder/vector index and a three-paper synthetic
+fixture that exercises machinery only — no retrieval-quality
+claims). No live Ollama/Qdrant/reranker run was performed for 6A;
+skipped integration tests remain unverified, not verification.
 
 Tests use temporary directories/databases and fake providers; no
 Ollama/Qdrant/GPU is required. Real-server checks are

@@ -119,6 +119,15 @@ class Settings:
     # and the per-request provider timeout (seconds).
     generation_slots: int = 1
     generation_timeout_seconds: float = 120.0
+    # Phase 6A multi-paper evidence collection bounds (explicit,
+    # validated paper selection; sequential fan-out).
+    multi_paper_min_papers: int = 2
+    multi_paper_max_papers: int = 12
+    multi_paper_max_subquestions: int = 3
+    multi_paper_max_tasks: int = 36
+    multi_paper_per_paper_limit: int = 4
+    multi_paper_total_limit: int = 36
+    multi_paper_concurrency: int = 1
     ingestion_workers: int = 1
     ingestion_lease_seconds: int = 120
     ingestion_poll_interval_seconds: float = 1.0
@@ -207,6 +216,17 @@ class Settings:
                 "reranker_model_path",
                 stripped_path or None,
             )
+        if self.multi_paper_min_papers > self.multi_paper_max_papers:
+            raise ConfigurationError(
+                "multi_paper_min_papers must be <= multi_paper_max_papers, "
+                f"got {self.multi_paper_min_papers} > {self.multi_paper_max_papers}"
+            )
+        if not 1 <= self.multi_paper_concurrency <= 4:
+            raise ConfigurationError(
+                "multi_paper_concurrency must be between 1 and 4, got "
+                f"{self.multi_paper_concurrency} (fan-out is sequential "
+                "in Phase 6A regardless)"
+            )
         if not 1 <= self.rerank_concurrency <= 4:
             raise ConfigurationError(
                 "rerank_concurrency must be between 1 and 4 (bounded "
@@ -268,6 +288,12 @@ class Settings:
             "rrf_rank_constant",
             "max_subquestions",
             "generation_slots",
+            "multi_paper_min_papers",
+            "multi_paper_max_papers",
+            "multi_paper_max_subquestions",
+            "multi_paper_max_tasks",
+            "multi_paper_per_paper_limit",
+            "multi_paper_total_limit",
             "ingestion_workers",
             "ingestion_lease_seconds",
             "ingestion_max_attempts",
@@ -501,6 +527,13 @@ class Settings:
             retrieval_max_results=get_int("RAG_RETRIEVAL_MAX_RESULTS", 25),
             max_subquestions=get_int("RAG_MAX_SUBQUESTIONS", 3),
             generation_slots=get_int("RAG_GENERATION_SLOTS", 1),
+            multi_paper_min_papers=get_int("RAG_MULTI_PAPER_MIN_PAPERS", 2),
+            multi_paper_max_papers=get_int("RAG_MULTI_PAPER_MAX_PAPERS", 12),
+            multi_paper_max_subquestions=get_int("RAG_MULTI_PAPER_MAX_SUBQUESTIONS", 3),
+            multi_paper_max_tasks=get_int("RAG_MULTI_PAPER_MAX_TASKS", 36),
+            multi_paper_per_paper_limit=get_int("RAG_MULTI_PAPER_PER_PAPER_LIMIT", 4),
+            multi_paper_total_limit=get_int("RAG_MULTI_PAPER_TOTAL_LIMIT", 36),
+            multi_paper_concurrency=get_int("RAG_MULTI_PAPER_CONCURRENCY", 1),
             generation_timeout_seconds=get_float(
                 "RAG_GENERATION_TIMEOUT_SECONDS", 120.0
             ),
