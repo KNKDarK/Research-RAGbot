@@ -25,7 +25,7 @@ def test_fakes_run_writes_report(tmp_path) -> None:
     assert report["dataset"]["synthetic"] is True
     assert report["summary"]["failed_query_count"] == 0
     assert report["summary"]["chunk_recall@6"] == 1.0
-    assert report["environment_verification"]["ollama"] == "not_applicable"
+    assert report["environment_verification"]["embedding"] == "not_applicable"
     assert report["active_index"]["index_version"]
 
 
@@ -117,7 +117,7 @@ def test_sqlite_mode_with_empty_database_fails_every_query_honestly(
     )
     monkeypatch.setenv("RAG_APP_DATA_DIR", str(data_root))
     monkeypatch.setenv("RAG_QDRANT_URL", "http://127.0.0.1:63999")
-    monkeypatch.setenv("RAG_OLLAMA_URL", "http://127.0.0.1:63999")
+    monkeypatch.setenv("RAG_RUNTIME_BUNDLE_DIR", str(tmp_path / "no-bundle"))
 
     output = tmp_path / "report.json"
     code = main(

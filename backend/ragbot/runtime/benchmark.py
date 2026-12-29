@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ragbot.config import Settings
-from ragbot.providers.ollama import OllamaError
+from ragbot.providers.llama_cpp import LlamaCppError
 from ragbot.runtime.capabilities import (
     InferenceProviderAdapter,
     UnsupportedProfileError,
@@ -176,10 +176,12 @@ class BenchmarkEngine:
                 break
         total_ms = (self._clock() - started) * 1000.0
         if not saw_done:
-            raise OllamaError("benchmark stream ended before completion")
+            raise LlamaCppError("benchmark stream ended before completion")
         if text_parts == 0:
-            raise OllamaError("benchmark produced empty output")
-        eval_count = _as_int(info.get("eval_count"))
+            raise LlamaCppError("benchmark produced empty output")
+        eval_count = _as_int(info.get("eval_count")) or _as_int(
+            info.get("completion_tokens")
+        )
         eval_duration_ms = _ns_to_ms(info.get("eval_duration"))
         tokens_per_second: float | None = None
         if eval_count is not None and eval_duration_ms:
@@ -189,7 +191,10 @@ class BenchmarkEngine:
             total_ms=total_ms,
             fragments=fragments,
             provider_load_duration_ms=_ns_to_ms(info.get("load_duration")),
-            provider_prompt_eval_count=_as_int(info.get("prompt_eval_count")),
+            provider_prompt_eval_count=(
+                _as_int(info.get("prompt_eval_count"))
+                or _as_int(info.get("prompt_tokens"))
+            ),
             provider_prompt_eval_duration_ms=_ns_to_ms(
                 info.get("prompt_eval_duration")
             ),
@@ -239,7 +244,7 @@ class BenchmarkEngine:
                 measured_samples.append(self._run_once())
         except UnsupportedProfileError as exc:
             failure_reason = f"unsupported_profile: {exc}"
-        except OllamaError as exc:
+        except LlamaCppError as exc:
             failure_reason = self._classify_provider_error(exc)
         except Exception as exc:  # noqa: BLE001 - bounded, never raw dumps
             failure_reason = f"benchmark_error: {type(exc).__name__}: {exc}"
@@ -336,7 +341,7 @@ class BenchmarkEngine:
         )
 
     @staticmethod
-    def _classify_provider_error(exc: OllamaError) -> str:
+    def _classify_provider_error(exc: LlamaCppError) -> str:
         message = bounded_reason(str(exc)) or "provider error"
         lowered = message.lower()
         if any(hint in lowered for hint in _OOM_HINTS):

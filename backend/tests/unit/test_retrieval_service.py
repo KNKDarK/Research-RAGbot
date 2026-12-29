@@ -177,7 +177,7 @@ def _v2_database(tmp_path: Path) -> Database:
 
 def test_v2_to_v3_migration_backfills_fts5_and_keeps_data(tmp_path: Path) -> None:
     database = _v2_database(tmp_path)
-    assert database.initialize() == 7  # v3 backfill applied (v4/v5 also run)
+    assert database.initialize() == 8  # v3 backfill applied (later versions also run)
     with database.connection() as conn:
         assert fts5_available(conn)
         hits = conn.execute(
@@ -285,13 +285,10 @@ def test_config_mismatch_is_rebuild_required(
     tmp_path: Path,
 ) -> None:
     _seed(tmp_path, database, settings, embedder, vector_index, "a.txt", b"alpha beta")
-    other = Settings.from_env(
-        {
-            "RAG_APP_DATA_DIR": str(settings.app_data_dir),
-            "RAG_EMBED_MODEL": "some-other-model",
-        }
+    other_embedder = FakeEmbedder(
+        dimension=embedder.dimension, model="some-other-model"
     )
-    mismatched = RetrievalService(database, other, embedder, vector_index)
+    mismatched = RetrievalService(database, settings, other_embedder, vector_index)
     with pytest.raises(RetrievalRebuildRequired):
         mismatched.search("alpha")
 
@@ -804,7 +801,8 @@ def test_search_needs_no_llm_model_configured(
     vector_index: FakeVectorIndex,
     retrieval: RetrievalService,
 ) -> None:
-    assert settings.llm_model is None
+    # Search needs embeddings + Qdrant only; no generation bundle needed.
+    assert not settings.resolved_runtime_bundle_dir.exists()
     _seed(
         tmp_path,
         database,

@@ -5,8 +5,8 @@ execution-mode metadata, coordination status, whether background
 indexing is currently deferred behind an interactive lease, active
 generation/lease counts, recent aggregate timings, the latest
 telemetry snapshot (``null`` values mean unknown/unavailable — never
-fabricated zeros), Ollama running-model inspection state when
-available, and the offload control status (``not_implemented`` /
+fabricated zeros), embedded generation-runtime lifecycle state,
+and the offload control status (``not_implemented`` /
 ``unmanaged`` in Phase 7A).
 
 The endpoint is strictly read-only: it never loads/unloads/pulls
@@ -14,7 +14,8 @@ models, never shells out beyond the optional bounded ``nvidia-smi``
 collector, never mutates production state, and is not a prerequisite
 for liveness or readiness. No paths, environment values, secrets,
 raw provider responses, or document/query/answer content are exposed.
-Adaptive GPU offloading transitions are **not** implemented (Phase 7B).
+Adaptive GPU offloading transitions are **not** implemented;
+manual verified profiles apply at idle request boundaries (Phase 7B).
 """
 
 from __future__ import annotations

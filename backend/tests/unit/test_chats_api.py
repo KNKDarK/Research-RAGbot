@@ -23,7 +23,7 @@ from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import IngestionWorker
 from ragbot.main import create_app
 from ragbot.providers.base import GenerationChunk
-from ragbot.providers.ollama import OllamaError
+from ragbot.providers.llama_cpp import LlamaCppError
 from ragbot.retrieval.service import RetrievalService
 from ragbot.storage.database import Database
 from ragbot.storage.documents import DocumentRepository
@@ -232,7 +232,7 @@ def test_stream_provider_failure_emits_error_never_done(
 ) -> None:
     client = seeded.client
     chat_id = _chat(client)
-    generator.script = ["partial ", OllamaError("kaput", status=500)]
+    generator.script = ["partial ", LlamaCppError("kaput", status=500)]
     status, events, _headers = _stream(
         client,
         {
@@ -310,7 +310,7 @@ def test_stream_missing_model_is_409_but_search_still_works(
             "RAG_EMBED_MODEL": "fake-embed",
         }
     )
-    assert settings.llm_model is None
+    generator.model_id = None  # type: ignore[assignment]
     app = create_app(settings)
     with TestClient(app) as client:
         database: Database = app.state.database
@@ -343,7 +343,7 @@ def test_stream_missing_model_is_409_but_search_still_works(
         assert response.status_code == 409
         error = response.json()["error"]
         assert error["code"] == "generation_not_configured"
-        assert "RAG_LLM_MODEL" in (error["details"] or {})["hint"]
+        assert "MODEL_ARTIFACT_BLOCKED" in (error["details"] or {})["hint"]
         # Search unaffected by missing generation configuration.
         search = client.post("/api/v1/search", json={"query": "zephyrquill"})
         assert search.status_code == 200

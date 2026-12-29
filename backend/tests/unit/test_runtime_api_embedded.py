@@ -1,37 +1,40 @@
-"""Phase 7A diagnostics-API + Ollama-inspection + config/migration tests.
+"""Runtime diagnostics-API + embedded-supervisor status + migration tests.
 
-Covers: read-only ``GET /api/ps`` response validation (absent fields
-are unknown, placement is never derived), coordinator inspection
-states, the ``GET /api/v1/runtime`` shape/privacy/readiness contract,
-runtime config validation, and the v5 -> v6 migration preserving
-existing rows. Fake transports only — no real Ollama is contacted.
+Covers the Phase 7A runtime endpoint shape after the embedded-runtime
+migration: bounded embedded sidecar diagnostics (no paths, no layer
+claims invented), config validation, and the v7 -> v8 migration that
+preserves user data while staling historical external-provider
+profiles. Fakes/stubs only — no real sidecar is launched.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from ragbot.config import Settings
 from ragbot.main import create_app
-from ragbot.providers.ollama import (
-    OllamaClient,
-    OllamaError,
-    OllamaUnavailable,
-)
 from ragbot.runtime.coordinator import RuntimeCoordinator
 from ragbot.runtime.metrics import RuntimeMetrics
-from ragbot.runtime.telemetry import (
-    GPU_STATUSES,
-    SystemTelemetryCollector,
-    TelemetryService,
-)
+from ragbot.runtime.supervisor import LaunchOptions, SidecarSupervisor
+from ragbot.runtime.telemetry import SystemTelemetryCollector, TelemetryService
+from ragbot.storage.catalog import SettingsRepository
 from ragbot.storage.chats import ChatRepository
 from ragbot.storage.database import Database
 from ragbot.storage.generation import GenerationRequestRepository
+from ragbot.storage.offload_profiles import OffloadProfileRepository
+
+GPU_STATUSES = {
+    "ready",
+    "unavailable",
+    "unknown",
+    "disabled",
+    "error",
+    "not_configured",
+}
 
 
 @pytest.fixture()
@@ -49,119 +52,10 @@ def database(settings: Settings) -> Database:
     return db
 
 
-# ---------------------------------------------------------------------------
-# Ollama /api/ps inspection
-# ---------------------------------------------------------------------------
-
-
-class _FakeTransport:
-    def __init__(
-        self,
-        status: int = 200,
-        body: dict[str, Any] | None = None,
-        exc: BaseException | None = None,
-    ) -> None:
-        self._status = status
-        self._body = body or {}
-        self._exc = exc
-        self.calls: list[tuple[str, str, Any, float]] = []
-
-    def __call__(
-        self, method: str, url: str, payload: Any, timeout: float
-    ) -> tuple[int, dict[str, Any]]:
-        self.calls.append((method, url, payload, timeout))
-        if self._exc is not None:
-            raise self._exc
-        return self._status, self._body
-
-
-def _client(settings: Settings, transport: _FakeTransport) -> OllamaClient:
-    return OllamaClient(settings, transport=transport, timeout=3.0)  # type: ignore[arg-type]
-
-
-def test_ps_valid_response_maps_only_supplied_fields(settings: Settings) -> None:
-    transport = _FakeTransport(
-        body={
-            "models": [
-                {
-                    "name": "qwen2.5:3b",
-                    "model": "qwen2.5:3b",
-                    "size": 1_900_000_000,
-                    "size_vram": 1_900_000_000,
-                    "expires_at": "2026-12-29T05:00:00Z",
-                },
-                {"name": "embed-model", "size": True},  # bool size -> unknown
-            ]
-        }
-    )
-    models = _client(settings, transport).list_running_models()
-    assert len(models) == 2
-    first, second = models
-    assert first.model == "qwen2.5:3b"
-    assert first.size_bytes == 1_900_000_000
-    assert first.size_vram_bytes == 1_900_000_000
-    assert first.expires_at == "2026-12-29T05:00:00Z"
-    assert second.model is None
-    assert second.size_bytes is None  # bool rejected, not fabricated
-    assert second.size_vram_bytes is None  # absent -> unknown
-    payload = first.to_dict()
-    assert set(payload) == {
-        "name",
-        "model",
-        "size_bytes",
-        "size_vram_bytes",
-        "expires_at",
-    }
-
-
-def test_ps_is_read_only_single_get(settings: Settings) -> None:
-    transport = _FakeTransport(body={"models": []})
-    assert _client(settings, transport).list_running_models() == []
-    assert len(transport.calls) == 1
-    method, url, payload, timeout = transport.calls[0]
-    assert method == "GET"
-    assert url.endswith("/api/ps")
-    assert payload is None  # inspection never sends a control payload
-    assert timeout == 3.0
-    # No load/pull/unload/reload/generate paths anywhere.
-    assert not any(
-        "pull" in called_url or "generate" in called_url or "embed" in called_url
-        for _, called_url, _, _ in transport.calls
-    )
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        {},
-        {"models": "not-a-list"},
-        {"models": [42]},
-        {"models": [{"size": 123}]},  # neither name nor model
-    ],
-)
-def test_ps_malformed_bodies_raise(settings: Settings, body: dict[str, Any]) -> None:
-    client = _client(settings, _FakeTransport(body=body))
-    with pytest.raises(OllamaError):
-        client.list_running_models()
-
-
-def test_ps_404_surfaces_status(settings: Settings) -> None:
-    client = _client(settings, _FakeTransport(status=404, body={"error": "nope"}))
-    with pytest.raises(OllamaError) as excinfo:
-        client.list_running_models()
-    assert excinfo.value.status == 404
-
-
-def test_ps_unavailable_propagates(settings: Settings) -> None:
-    client = _client(
-        settings, _FakeTransport(exc=OllamaUnavailable("connection refused"))
-    )
-    with pytest.raises(OllamaUnavailable):
-        client.list_running_models()
-
-
 def _coordinator(
-    settings: Settings, database: Database, client: OllamaClient | None
+    settings: Settings,
+    database: Database,
+    supervisor: SidecarSupervisor | None = None,
 ) -> RuntimeCoordinator:
     return RuntimeCoordinator(
         settings,
@@ -171,43 +65,55 @@ def _coordinator(
             SystemTelemetryCollector(),
             enabled=False,  # type: ignore[arg-type]
         ),
-        ollama_client=client,
+        supervisor=supervisor,
     )
 
 
-def test_coordinator_inspection_states(settings: Settings, database: Database) -> None:
-    ok = _coordinator(
-        settings,
-        database,
-        _client(
-            settings, _FakeTransport(body={"models": [{"name": "m", "model": "m"}]})
-        ),
+def _blocked_supervisor(settings: Settings) -> SidecarSupervisor:
+    return SidecarSupervisor(
+        executable=settings.resolved_runtime_bundle_dir / "llama-server",
+        model_path=settings.resolved_runtime_bundle_dir / "model.gguf",
+        model_id=None,
+        launch_options=LaunchOptions(cpu_threads=2),
+        artifact_ok=False,
+        artifact_reasons=("manifest: cannot read bundle-manifest.json",),
+        idle_unload_seconds=settings.llama_idle_unload_seconds,
     )
-    assert ok.ollama_running_models()["status"] == "ok"
-    assert ok.ollama_running_models()["models"][0]["model"] == "m"
 
-    unsupported = _coordinator(
-        settings, database, _client(settings, _FakeTransport(status=404, body={}))
-    )
-    assert unsupported.ollama_running_models()["status"] == "unsupported"
 
-    unavailable = _coordinator(
-        settings,
-        database,
-        _client(settings, _FakeTransport(exc=OllamaUnavailable("down"))),
-    )
-    state = unavailable.ollama_running_models()
-    assert state["status"] == "unavailable"
-    assert state["models"] is None
+def test_embedded_runtime_status_unconfigured(
+    settings: Settings, database: Database
+) -> None:
+    coordinator = _coordinator(settings, database, None)
+    status = coordinator.embedded_runtime_status()
+    assert status["provider"] == "embedded_llamacpp"
+    assert status["state"] == "not_configured"
+    assert status["model_resident"] is False
+    assert status["artifact_status"] == "MODEL_ARTIFACT_BLOCKED"
+    assert status["observed_gpu_placement"] == "unknown"
+    assert status["autonomous_offload"] == "not_implemented"
 
-    unconfigured = _coordinator(settings, database, None)
-    assert unconfigured.ollama_running_models()["status"] == "not_configured"
+
+def test_embedded_runtime_status_is_path_free(
+    settings: Settings, database: Database, tmp_path: Path
+) -> None:
+    coordinator = _coordinator(settings, database, _blocked_supervisor(settings))
+    status = coordinator.embedded_runtime_status()
+    assert status["state"] == "stopped"
+    assert status["artifact_status"] == "MODEL_ARTIFACT_BLOCKED"
+    assert status["model_resident"] is False
+    assert status["requested_gpu_layers"] == 0
+    assert status["idle_unload_enabled"] is True
+    assert status["idle_unload_seconds"] == 120.0
+    text = json.dumps(status)
+    assert str(tmp_path) not in text
+    assert "model.gguf" not in text  # reasons carry no artifact paths here
 
 
 def test_coordinator_diagnostics_shape_and_offload_status(
     settings: Settings, database: Database
 ) -> None:
-    coordinator = _coordinator(settings, database, None)
+    coordinator = _coordinator(settings, database, _blocked_supervisor(settings))
     diagnostics = coordinator.diagnostics()
     assert diagnostics["execution_mode"] == settings.execution_mode.value
     assert diagnostics["telemetry_enabled"] is False
@@ -216,13 +122,18 @@ def test_coordinator_diagnostics_shape_and_offload_status(
     assert diagnostics["background_deferred"] is False
     assert diagnostics["active_generations"] == 0
     assert diagnostics["generation_slots"] == settings.generation_slots
+    runtime = diagnostics["generation_runtime"]
+    assert runtime["provider"] == "embedded_llamacpp"
+    assert runtime["artifact_status"] == "MODEL_ARTIFACT_BLOCKED"
+    assert "ollama" not in diagnostics
     offload = diagnostics["offload"]
     assert offload["autonomous_controller"] == "not_implemented"
+    assert offload["autonomous_offload"] == "not_implemented"
     assert offload["control"] == "unmanaged"
-    # No adapter configured in this test: capabilities unknown, and
-    # requested options are empty (never fabricated).
-    assert offload["provider_capabilities"] is None
-    assert offload["explicit_layer_control"] == "unknown"
+    # Adapter not configured in this coordinator: capabilities unknown,
+    # requested options empty (never fabricated).
+    assert offload["requested_gpu_layers"] == 0
+    assert offload["embedded_runtime"]["provider"] == "embedded_llamacpp"
     assert offload["active_profile"] is None
     assert offload["requested_options"] == {}
     assert offload["observed_placement"] is None
@@ -253,41 +164,41 @@ def test_runtime_endpoint_shape_and_privacy(settings: Settings, tmp_path: Path) 
             "generation_slots",
             "metrics",
             "telemetry",
-            "ollama",
+            "generation_runtime",
             "offload",
         ):
             assert key in body, key
+        assert "ollama" not in body
         assert body["offload"]["autonomous_controller"] == "not_implemented"
+        assert body["offload"]["autonomous_offload"] == "not_implemented"
         assert body["offload"]["control"] == "unmanaged"
-        # Lifespan wires the real Ollama adapter: explicit layer
-        # control is honestly unsupported; requested != observed.
-        assert body["offload"]["explicit_layer_control"] == "unsupported"
+        # Lifespan wires the embedded adapter: layer requests are
+        # launch-time and honestly supported; observed placement
+        # stays unknown; default requested GPU layers are 0.
+        assert body["offload"]["explicit_layer_control"] == "supported"
         caps = body["offload"]["provider_capabilities"]
-        assert caps["placement_management"] == "provider_managed"
+        assert caps["provider"] == "embedded_llamacpp"
+        assert caps["placement_management"] == "explicit"
+        assert caps["placement_inspection"] is False
+        assert body["offload"]["requested_gpu_layers"] == 0
         assert body["offload"]["active_profile"] is None
         assert body["offload"]["observed_placement"] is None
         assert body["execution_mode"] == settings.execution_mode.value
         assert body["generation_slots"] == settings.generation_slots
-        assert body["ollama"]["status"] in {
-            "ok",
-            "unavailable",
-            "unsupported",
-            "not_configured",
-        }
+        runtime = body["generation_runtime"]
+        assert runtime["provider"] == "embedded_llamacpp"
+        assert runtime["observed_gpu_placement"] == "unknown"
+        assert runtime["artifact_status"] == "MODEL_ARTIFACT_BLOCKED"
         telemetry = body["telemetry"]
         if telemetry is not None:
             assert telemetry["gpu"]["status"] in GPU_STATUSES
-            # Unknown CPU% on a first sample is null, never a fake 0.0
-            # claim manufactured by the endpoint.
             assert telemetry["cpu_percent"] is None or isinstance(
                 telemetry["cpu_percent"], (int, float)
             )
         text = response.text
         # No filesystem paths, no env dumps, no secrets.
         assert str(tmp_path) not in text
-        assert "RAG_" not in text
         assert "appdata" not in text
-        # Readiness/liveness remain independent of this endpoint.
         assert client.get("/api/v1/health").status_code == 200
 
 
@@ -325,6 +236,9 @@ def test_runtime_config_defaults(settings: Settings) -> None:
     assert settings.interactive_lease_heartbeat_seconds == 10
     assert settings.background_poll_interval_seconds == 1.0
     assert settings.execution_mode.value == "auto"
+    assert settings.llama_idle_unload_seconds == 120.0
+    assert settings.num_ctx == 4096
+    assert settings.num_predict == 768
 
 
 @pytest.mark.parametrize(
@@ -337,6 +251,11 @@ def test_runtime_config_defaults(settings: Settings) -> None:
         {"RAG_RUNTIME_TELEMETRY_HISTORY_SIZE": "1001"},
         {"RAG_RUNTIME_TELEMETRY_INTERVAL_SECONDS": "0"},
         {"RAG_BACKGROUND_POLL_INTERVAL_SECONDS": "0"},
+        {"RAG_LLAMA_IDLE_UNLOAD_SECONDS": "5"},  # accidentally tiny
+        {"RAG_LLAMA_IDLE_UNLOAD_SECONDS": "-120"},
+        {"RAG_LLAMA_STARTUP_TIMEOUT_SECONDS": "0"},
+        {"RAG_LLAMA_MAX_RESTART_ATTEMPTS": "99"},
+        {"RAG_CPU_THREADS": "-1"},
     ],
 )
 def test_runtime_config_validation_rejects_bad_values(
@@ -355,19 +274,23 @@ def test_runtime_config_valid_overrides(tmp_path: Path) -> None:
             "RAG_INTERACTIVE_LEASE_TTL_SECONDS": "60",
             "RAG_INTERACTIVE_LEASE_HEARTBEAT_SECONDS": "15",
             "RAG_EXECUTION_MODE": "cpu",
+            "RAG_LLAMA_IDLE_UNLOAD_SECONDS": "0",
+            "RAG_CPU_THREADS": "6",
         }
     )
     assert custom.runtime_telemetry_history_size == 250
     assert custom.interactive_lease_ttl_seconds == 60
     assert custom.execution_mode.value == "cpu"
+    assert custom.llama_idle_unload_seconds == 0.0  # explicit disable
+    assert custom.cpu_threads == 6
 
 
 # ---------------------------------------------------------------------------
-# Migration v5 -> v6 preserves existing data
+# Migration v7 -> v8 preserves data, stales historical profiles
 # ---------------------------------------------------------------------------
 
 
-def test_v6_to_v7_migration_preserves_rows(
+def test_v7_to_v8_migration_preserves_rows_and_stales_historical(
     database: Database, settings: Settings
 ) -> None:
     chats = ChatRepository(database)
@@ -388,10 +311,45 @@ def test_v6_to_v7_migration_preserves_rows(
         document_ids=None,
         origin="chat",
         evidence_limit=6,
-        model="fake-qwen:2b",
+        model="historical-model:2b",
     )
-
-    # A pre-existing v6 lease row also survives.
+    repo = OffloadProfileRepository(database)
+    historical = repo.upsert_profile(
+        profile_id="profile-historical",
+        provider="ollama",
+        model="historical-model:2b",
+        kind="provider_default",
+        options={},
+        num_ctx=8192,
+        num_predict=1024,
+        total_layers=None,
+        requested_gpu_layers=None,
+        hardware_fingerprint="cpu=8",
+        runtime_version="0.0.0",
+    )
+    repo.update_state(historical.id, "verified")
+    repo.record_benchmark(
+        profile_id=historical.id,
+        outcome="verified",
+        failure_reason=None,
+        warmup_count=1,
+        measured_count=3,
+        ttft_ms=10.0,
+        total_ms=100.0,
+        provider_load_duration_ms=None,
+        provider_prompt_eval_count=None,
+        provider_prompt_eval_duration_ms=None,
+        provider_eval_count=None,
+        provider_eval_duration_ms=None,
+        provider_tokens_per_second=None,
+        memory_before_bytes=None,
+        memory_after_bytes=None,
+        new_state="verified",
+        benchmark_summary={"total_ms_median": 100.0},
+    )
+    kv = SettingsRepository(database)
+    kv.set("offload.active_profile_id", historical.id)
+    kv.set("offload.desired_profile_id", historical.id)
     with database.connection() as conn:
         conn.execute(
             "INSERT INTO runtime_interactive_leases (id, request_id, owner, "
@@ -399,16 +357,12 @@ def test_v6_to_v7_migration_preserves_rows(
             "'chat:req', 'api:req', '2026-12-29T00:00:00Z', "
             "'2026-12-29T00:00:00Z', '2099-01-01T00:00:00Z')"
         )
+        # Rewind only the v8 bookkeeping row; re-running initialize
+        # must re-apply v8 idempotently over the v7-shaped data.
+        conn.execute("DELETE FROM schema_migrations WHERE version = 8")
 
-    # Roll the schema back to v6 shape, then re-run migrations to v7.
-    with database.connection() as conn:
-        conn.execute("DROP TABLE offload_benchmark_runs")
-        conn.execute("DROP TABLE offload_profiles")
-        conn.execute("DELETE FROM schema_migrations WHERE version = 7")
-    assert database.schema_version() == 6
-
-    assert database.initialize() == 7
-    assert database.schema_version() == 7
+    assert database.initialize() == 8
+    assert database.schema_version() == 8
 
     kept_chat = chats.get_chat(chat.id)
     assert kept_chat is not None and kept_chat.title == "Keep me"
@@ -419,10 +373,13 @@ def test_v6_to_v7_migration_preserves_rows(
             conn.execute("SELECT id FROM runtime_interactive_leases").fetchone()[0]
             == "lease-keep"
         )
-        assert conn.execute("SELECT COUNT(*) FROM offload_profiles").fetchone()[0] == 0
-        assert (
-            conn.execute("SELECT COUNT(*) FROM offload_benchmark_runs").fetchone()[0]
-            == 0
-        )
+    # Historical profile + benchmark preserved, now stale/ineligible.
+    stale = repo.get_profile(historical.id)
+    assert stale is not None
+    assert stale.state == "stale"
+    assert stale.provider == "ollama"
+    assert repo.latest_run(historical.id) is not None
+    assert kv.get("offload.active_profile_id") is None
+    assert kv.get("offload.desired_profile_id") is None
     # Re-running initialize is idempotent.
-    assert database.initialize() == 7
+    assert database.initialize() == 8

@@ -5,7 +5,7 @@ collection, embedding model/dimension, measured document/chunk
 counts, whether the current configuration matches the active
 manifest, and whether a rebuild is required. It performs no
 reconciliation writes and keeps answering (with degraded fields)
-when Ollama/Qdrant are unavailable; only an uninitialized database
+when the embedded embedding provider/Qdrant are unavailable; only an uninitialized database
 yields ``503``. There is deliberately no query/chat endpoint here.
 """
 
@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 from ragbot.config import Settings
 from ragbot.ingestion.indexing import IndexingService
-from ragbot.providers.ollama import OllamaClient
+from ragbot.providers.embedding import build_embedding_provider
 from ragbot.providers.qdrant import QdrantVectorIndex
 
 __all__ = ["ActiveIndexStatus", "IndexStatusResponse", "router"]
@@ -61,10 +61,13 @@ def index_status(request: Request) -> IndexStatusResponse:
             detail="database is not initialized (lifespan has not run)",
         )
     settings: Settings = request.app.state.settings
+    embedder = getattr(request.app.state, "embedding_provider", None) or (
+        build_embedding_provider(settings)
+    )
     service = IndexingService(
         database,
         settings,
-        OllamaClient(settings, timeout=settings.embedding_timeout_seconds),
+        embedder,
         QdrantVectorIndex(settings, timeout=settings.qdrant_timeout_seconds),
     )
     status = service.index_status()

@@ -1,6 +1,6 @@
 """Grounded answer generation (Phase 4B).
 
-Connects the Phase 4A retrieval service to the configured Ollama
+Connects the Phase 4A retrieval service to the configured embedded
 generation model: prompt construction, streamed generation, backend
 citation validation, honest persistence. No reranking, query
 rewriting, or multi-paper planning happens here.

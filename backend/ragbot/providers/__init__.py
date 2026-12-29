@@ -6,11 +6,17 @@ from ragbot.providers.base import (
     GenerationProvider,
     ModelCatalogProvider,
 )
-from ragbot.providers.ollama import (
-    OllamaClient,
-    OllamaError,
-    OllamaUnavailable,
-    invoke_with_retry,
+from ragbot.providers.embedding import (
+    EmbeddingArtifactBlocked,
+    EmbeddingProviderError,
+    EmbeddingRuntimeUnavailable,
+    LocalEmbeddingProvider,
+)
+from ragbot.providers.llama_cpp import (
+    ContextBudgetExceeded,
+    LlamaCppError,
+    LlamaCppGenerationProvider,
+    LlamaCppUnavailable,
 )
 from ragbot.providers.qdrant import (
     CollectionInfo,
@@ -24,18 +30,22 @@ from ragbot.providers.qdrant import (
 
 __all__ = [
     "CollectionInfo",
+    "ContextBudgetExceeded",
+    "EmbeddingArtifactBlocked",
     "EmbeddingProvider",
+    "EmbeddingProviderError",
+    "EmbeddingRuntimeUnavailable",
     "GenerationChunk",
     "GenerationProvider",
+    "LlamaCppError",
+    "LlamaCppGenerationProvider",
+    "LlamaCppUnavailable",
+    "LocalEmbeddingProvider",
     "ModelCatalogProvider",
-    "OllamaClient",
-    "OllamaError",
-    "OllamaUnavailable",
     "QdrantError",
     "QdrantUnavailable",
     "QdrantVectorIndex",
     "ScoredPoint",
     "VectorIndexProvider",
     "VectorPoint",
-    "invoke_with_retry",
 ]

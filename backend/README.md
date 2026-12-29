@@ -9,7 +9,7 @@ originals hashed incrementally and stored by SHA-256, exact duplicates
 idempotent), TXT/Markdown/PyMuPDF parsing into structured blocks, and
 parent/child chunking persisted in SQLite. **Phase 3 adds embeddings +
 durable Qdrant indexing:** the standalone worker embeds child chunks
-(BGE-M3 via Ollama by default) into versioned Qdrant collections behind
+(via the app-managed embedded embedding provider) into versioned Qdrant collections behind
 an atomic alias, verifies exact point counts, and only then marks
 documents `ready`. Index version identity is a fingerprint of everything
 affecting vector compatibility; configuration changes require an
@@ -20,7 +20,7 @@ SQLite FTS5 lexical candidates via reciprocal-rank fusion,
 revalidates every candidate against authoritative SQLite state, and
 returns bounded evidence blocks labelled `E1…En` mapped to stable
 chunk/document ids — ready for Phase 4B cited generation. **Phase
-4B connects retrieval to the exact configured Ollama model:** chats
+4B connects retrieval to the exact bundle generation model:** chats
 persist durably, answers stream over SSE from grounded evidence only,
 citations are backend-validated against the evidence supplied for
 that answer, and terminal states (completed/cancelled/failed/
@@ -36,30 +36,36 @@ fallback on any failure) with A/B evaluation against 5A baselines.
 Explicitly **not yet** (later roadmap phases): query
 rewriting/follow-up handling (questions are answered standalone
 against persistent history), chat streaming beyond SSE, React/Tauri
-UI, multi-paper reasoning, and GPU adaptation. `RAG_LLM_MODEL` is
-required **only** for generation; startup, import, indexing, and
-search work without it. The legacy Streamlit
+UI, multi-paper reasoning, and GPU adaptation. Generation and embedding identities come only from the verified
+runtime bundle (`RAG_RUNTIME_BUNDLE_DIR`); startup, import, and
+search work without valid artifacts, but generation/indexing fail
+closed (`MODEL_ARTIFACT_BLOCKED` / `EMBEDDING_ARTIFACT_BLOCKED`). The legacy Streamlit
 application (`../app.py`, `../engine.py`, `../requirements.txt`) is
 untouched; ChromaDB, if present locally, remains a legacy backup only —
-its vectors are never reused with BGE-M3.
+its vectors are never reused with the embedded embedding model.
 
 ## External services (bring your own)
 
-The backend **starts and serves imports/status with neither service
-running**. For real indexing you need, on your own machine:
+The backend **starts and serves imports/status with neither bundle
+artifacts nor Qdrant present**. For real indexing/generation you
+need, on your own machine:
 
-- **Ollama** serving the configured embedding model. Pull it yourself
-  (the backend never downloads or pulls models):
-  `ollama pull bge-m3` (only if you want BGE-M3; `RAG_EMBED_MODEL`
-  selects the tag, dimension is discovered by probing, never assumed).
+- **A verified embedded runtime bundle** at `RAG_RUNTIME_BUNDLE_DIR`
+  (default `<data_dir>/runtime-bundle`): a `bundle-manifest.json` plus
+  hash-verified llama.cpp runtime executable (+ native libraries),
+  generation GGUF model, and embedding artifacts, all supplied by the
+  operator. The backend never downloads, pulls, or invents artifacts;
+  missing/invalid ones fail closed with `MODEL_ARTIFACT_BLOCKED` /
+  `EMBEDDING_ARTIFACT_BLOCKED` (see `ragbot/runtime/bundle.py`).
 - **Qdrant in server mode** (local/embedded mode is not used):
   `cd backend && docker compose -f docker-compose.qdrant.yml up -d`
   publishes REST on `127.0.0.1:6333` only, with a named volume.
   Equivalent manual run: `docker run -p 127.0.0.1:6333:6333 -v qdrant_data:/qdrant/storage qdrant/qdrant:v1.11.3`.
 
-When a service is unavailable: parsing/chunking continues; documents
-park at `awaiting_indexing` and indexing defers (visible in logs,
-`/api/v1/index/status`, and readiness) until the service returns.
+When the embedded embedding artifacts or Qdrant are unavailable:
+parsing/chunking continues; documents park at `awaiting_indexing` and
+indexing defers (visible in logs, `/api/v1/index/status`, and
+readiness) until they become available.
 Failures *during* indexing fail that job+document with the real error;
 retry converges on the same deterministic points.
 
@@ -72,16 +78,17 @@ venv/pip install from `pyproject.toml` also works).
 ```bash
 cd backend
 uv sync --extra dev          # or: python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
-cp .env.example .env         # then set RAG_LLM_MODEL to the exact tag from `ollama list` (generation only; not needed for indexing)
+cp .env.example .env         # then set RAG_RUNTIME_BUNDLE_DIR to your verified embedded bundle (see External services)
 ```
 
 Notes:
 
-- There is deliberately **no default generation-model tag**: if
-  `RAG_LLM_MODEL` is unset or still a documentation placeholder,
-  generation-time code will refuse to run rather than invent a tag.
-  Indexing/startup never require it.
-- The backend starts with **no Ollama, Qdrant, or GPU present**. It
+- There is deliberately **no default model**: generation/embedding
+  identities come only from the bundle manifest. Absent or invalid
+  artifacts block generation/indexing with `MODEL_ARTIFACT_BLOCKED` /
+  `EMBEDDING_ARTIFACT_BLOCKED` rather than falling back to downloads,
+  remote APIs, or test fakes. Startup/import/search still work.
+- The backend starts with **no bundle artifacts, Qdrant, or GPU present**. It
   binds to `127.0.0.1` by default; all-interface binds (`0.0.0.0`, `::`)
   are rejected as unsafe for this local-only service.
 
@@ -107,11 +114,13 @@ uv run python -m ragbot.index_admin rebuild   # explicit rebuild after embedding
 uv run python -m ragbot.index_admin clear-maintenance  # operator escape hatch
 ```
 
-First real indexing looks like: start Ollama (with the embed model
-pulled) + Qdrant, import documents, run the worker. The first indexing
+First real indexing looks like: supply a verified embedded bundle
+(embedding artifacts on disk) + start Qdrant, import documents, run
+the worker. The first indexing
 pass activates an empty versioned collection, then documents walk
 `awaiting_indexing → embedding → indexing → ready`. After changing
-`RAG_EMBED_MODEL` (or similar), run `index_admin rebuild`: it pauses
+the bundle's embedding identity (model/revision/artifacts/
+preprocessing), run `index_admin rebuild`: it pauses
 indexing (maintenance mode), builds a separate staging collection,
 validates exact counts, switches the alias atomically, and keeps the
 old collection. Chunking-configuration changes are refused (they
@@ -122,8 +131,8 @@ Endpoints:
 | Route | Meaning |
 |---|---|
 | `GET /api/v1/health` | Process liveness only — touches no dependency, never probes. |
-| `GET /api/v1/health/ready` | Dependency readiness. `200` when SQLite is initialized+migrated (indexing/retrieval degradation is reported per-dependency, not fatal). Ollama/Qdrant are probed live; the `index` capability reports `ready`/`unavailable`/`not_configured`/`not_initialized`/`rebuild_required`; the `retrieval` capability probes SQLite FTS5 availability explicitly; the `generation` capability reports `not_configured`/`ready`/`unavailable`/`model_not_installed` for the exact `RAG_LLM_MODEL` tag. |
-| `POST /api/v1/search` | Hybrid retrieval (Phase 4A). Body: `query` (required, non-empty), optional `document_ids`, `origin` (`preloaded`/`uploaded`), `limit`. Returns bounded parent-aware evidence labelled `E1…En` with chunk/document mapping, applied scope, diagnostics, and timing. Read-only; never requires `RAG_LLM_MODEL`. Errors: `422 validation_error`, `409 rebuild_required`, `503 index_unavailable`/`service_not_ready`/`retrieval_unavailable`. |
+| `GET /api/v1/health/ready` | Dependency readiness. `200` when SQLite is initialized+migrated (indexing/retrieval degradation is reported per-dependency, not fatal). Dependencies: `sqlite`; `embedding` (ready/blocked/unavailable from bundle validation); `qdrant` (probed live); `index` (`ready`/`unavailable`/`blocked`/`not_initialized`/`rebuild_required`); `retrieval` (SQLite FTS5 probe); `generation` (ready/blocked/unavailable from the embedded sidecar supervisor — probing never launches it); `reranking`. |
+| `POST /api/v1/search` | Hybrid retrieval (Phase 4A). Body: `query` (required, non-empty), optional `document_ids`, `origin` (`preloaded`/`uploaded`), `limit`. Returns bounded parent-aware evidence labelled `E1…En` with chunk/document mapping, applied scope, diagnostics, and timing. Read-only; never loads the generation model. Errors: `422 validation_error`, `409 rebuild_required`, `503 index_unavailable`/`service_not_ready`/`retrieval_unavailable`. |
 | `POST /api/v1/documents/import` | Multipart import (`file` required; `origin` default `uploaded`, `collection_id` default `default`). `201` new / `200` exact duplicate. Unsafe names/extensions → `422`. |
 | `GET /api/v1/documents` | List documents (`collection_id`, `status`, `limit` filters). |
 | `GET /api/v1/documents/{id}` | Document detail with **measured** parent/chunk counts and embedding/index versions once indexed. |
@@ -184,7 +193,7 @@ Indexing settings (Phase 3):
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `RAG_EMBED_MODEL` | `bge-m3` | Embedding model tag (exact; never pulled by the backend). |
+| `RAG_RUNTIME_BUNDLE_DIR` | `<data_dir>/runtime-bundle` | Operator-supplied verified embedded bundle (manifest + llama.cpp runtime + generation GGUF + embedding artifacts). Nothing is ever downloaded. |
 | `RAG_QDRANT_URL` | `http://127.0.0.1:6333` | Qdrant server (REST). |
 | `RAG_QDRANT_COLLECTION_ALIAS` | `ragbot_chunks` | Stable alias over versioned collections. |
 | `RAG_EMBEDDING_TIMEOUT_SECONDS` | `60` | Embed request timeout. |
@@ -221,10 +230,12 @@ Retrieval settings (Phase 4A):
 | `RAG_MULTI_PAPER_MAX_DEFERRED_ROUNDS` | `2` | Phase 6B: maximum deferred-evidence processing rounds after the primary notes pass. |
 | `RAG_MULTI_PAPER_DEFERRED_PER_ROUND` | `4` | Phase 6B: deferred chunks presented per paper per round. |
 | `RAG_RETRIEVAL_MAX_RESULTS` | `25` | Server-side cap on evidence items (1..100; larger requests are capped). |
-| `RAG_LLM_MODEL` | *(unset)* | Exact installed generation-model tag (`ollama list`). Never defaulted/invented/pulled; required only for chat answers. |
+| `RAG_LLAMA_IDLE_UNLOAD_SECONDS` | `120` | Idle-unload delay for the embedded generation sidecar (`0` disables; otherwise 10..86400). The owned process is terminated (never suspended) after the delay and cold-woken on the next request. |
 | `RAG_GENERATION_TIMEOUT_SECONDS` | `120` | Generation request/stream timeout (> 0). |
 | `RAG_GENERATION_SLOTS` | `1` | Concurrent streamed answers in this process (1..8); excess → `503 generation_busy`. |
-| `RAG_NUM_CTX` / `RAG_NUM_PREDICT` / `RAG_TEMPERATURE` | `8192` / `1024` / `0.1` | Ollama generation options. |
+| `RAG_NUM_CTX` / `RAG_NUM_PREDICT` / `RAG_TEMPERATURE` | `4096` / `768` / `0.1` | Embedded llama.cpp generation options (CPU-safe defaults). Oversized prompts fail closed with `CONTEXT_BUDGET_EXCEEDED` — never silently truncated. |
+| `RAG_CPU_THREADS` | *(auto)* | Sidecar CPU threads; auto prefers physical cores minus a reserve of 2, never below 1 worker. |
+| `RAG_LLAMA_BATCH_SIZE` / `RAG_LLAMA_MICRO_BATCH_SIZE` / `RAG_LLAMA_MMAP_ENABLED` | `128` / `32` / `true` | Sidecar launch batching / memory-mapping (CPU-safe defaults). |
 
 Chunking uses `RAG_CHILD_CHUNK_SIZE` 350 / `RAG_CHILD_CHUNK_OVERLAP`
 50 / `RAG_PARENT_TARGET_SIZE` ~1200 counted in **word tokens** — a
@@ -333,7 +344,7 @@ score(chunk) = Σ 1 / (RAG_RRF_RANK_CONSTANT + rank_leg)   (default k=60)
   leg still serves evidence; an empty leg is not a failure. No
   active index → `503 index_unavailable`; fingerprint conflict →
   `409 rebuild_required`. Retrieval is read-only (no alias/manifest/
-  vector mutation) and never requires `RAG_LLM_MODEL`.
+  vector mutation) and never loads the generation model.
 
 `document_ids` semantics: omitted = all ready documents; **empty
 list = validation error (never "all")**; unknown ids match nothing;
@@ -353,7 +364,7 @@ nothing is pulled or downloaded by the backend):
 ```bash
 cd backend
 docker compose -f docker-compose.qdrant.yml up -d   # Qdrant on 127.0.0.1:6333
-ollama list                                          # confirm bge-m3 present (pull it yourself if wanted)
+# artifacts already on disk via RAG_RUNTIME_BUNDLE_DIR (nothing is downloaded)
 uv run pytest -q -m integration                      # real FTS5 + Qdrant search + end-to-end (self-skips missing services)
 ```
 
@@ -439,7 +450,7 @@ uv run python -m ragbot.evaluate --output artifacts/smoke-report.json
 uv run python -m ragbot.evaluate --mode sqlite --allow-live \
   --dataset eval/my-dataset.json --output artifacts/report.json
 
-# Real Ollama + Qdrant, read-only (explicit opt-in required):
+# Real embedded bundle + Qdrant, read-only (explicit opt-in required):
 uv run python -m ragbot.evaluate --mode live --allow-live \
   --dataset eval/my-dataset.json --output artifacts/report.json
 
@@ -659,7 +670,7 @@ curl -X POST localhost:8000/api/v1/reasoning/evidence \
   order). There is no whole-library mode — an empty selection is a
   validation error, and duplicates are rejected. Unknown fields
   (model/candidate/collection overrides) are rejected; no
-  `RAG_LLM_MODEL` is required.
+generation model is loaded for evidence collection.
 - **Facets without rewriting.** Optional `subquestions` (max 3,
   distinct after normalization) are used verbatim; when absent the
   original `query` is the single facet. At most 36 paper × facet
@@ -752,8 +763,9 @@ same registry serves both modes). Idempotency follows Phase 4B:
 same `client_request_id` + identical payload replays the terminal
 outcome with no new model calls; different payload → `409
 client_request_id_conflict`; still running → `409
-request_in_progress`. A missing `RAG_LLM_MODEL` returns `409
-generation_not_configured` before anything is persisted; search
+request_in_progress`. Missing generation artifacts return `409
+generation_not_configured` (`MODEL_ARTIFACT_BLOCKED`) before
+anything is persisted; search
 and ingestion are unaffected. Generation concurrency shares the
 existing bounded slots with single-paper chat.
 
@@ -806,22 +818,22 @@ Verification status: unit tests use fake generation providers
 (prompt-dispatching scripted model) with the real 6A service over
 fake embedder/vector index, plus scripted bundles for deferred/
 truncation/cancellation edge cases. A guarded live integration
-test self-skips without a reachable Ollama/Qdrant and the exact
-configured models; **no live multi-paper verification has been
+test self-skips without a verified bundle/Qdrant; **no live multi-paper verification has been
 performed yet** (nothing was downloaded or pulled).
 
-Tests use temporary directories/databases and fake providers; no
-Ollama/Qdrant/GPU is required. Real-server checks are
+Tests use temporary directories/databases and fake providers (the
+embedded runtime is exercised against a fake sidecar subprocess);
+no bundle artifacts/Qdrant/GPU is required. Real-server checks are
 `integration`-marked and self-skip when unreachable — a skip is
 **not** verification; only a passing run against your real services
-verifies real BGE-M3/Qdrant behaviour (nothing is downloaded; the
+verifies real embedded-embedding/Qdrant behaviour (nothing is downloaded; the
 Qdrant test creates and cleans up only its own random-named
 collection/alias).
 
 ```bash
 cd backend
 uv run pytest -q                 # unit tests (incl. API/storage/indexing/retrieval fakes; real temp-SQLite FTS5); integration skips without servers
-uv run pytest -q -m integration  # opt-in: real Ollama (metadata + embed/stream-if-installed), Qdrant round-trip/search, end-to-end retrieval + generation
+uv run pytest -q -m integration  # opt-in: verified-bundle embedded generation/embeddings, Qdrant round-trip/search, end-to-end retrieval + generation (skips with MODEL_ARTIFACT_BLOCKED/EMBEDDING_ARTIFACT_BLOCKED without artifacts)
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy ragbot
@@ -860,16 +872,19 @@ Missing tool → `unknown`; failure/timeout/malformed output →
 `available` with only the tool-reported name/VRAM. Detection alone
 implies nothing about speed, layers, or placement.
 
-### Ollama running-model inspection
+### Embedded generation runtime inspection
 
-`GET /api/ps` is read through the existing bounded transport and
-cached by the coordinator (`ok | unavailable | unsupported (404) |
-not_configured`). Only returned fields are exposed (model id, size,
-`size_vram`, expiry); absent fields are unknown. The inspection is
-strictly read-only — nothing is loaded, unloaded, pulled, or
-reloaded — and presence in the list does not prove the configured
-model is healthy. No layer split or partial-offload claim is
-derived from `size_vram`.
+`GET /api/v1/runtime` reports the embedded llama.cpp supervisor's
+bounded diagnostics under `generation_runtime`: lifecycle state
+(`stopped|starting|ready|unloading|failed`), whether the model is
+resident, idle-unload configuration/counters (starts, cold wakes,
+idle unloads), active leases, last-used/startup timings, requested
+CPU settings with `requested_gpu_layers`, and bounded errors.
+Inspection is strictly read-only — probing never launches the
+sidecar. Observed GPU placement stays `unknown` unless genuinely
+verified; there is no `/api/ps`-style external inspection and no
+layer-split claim is ever derived from process metadata.
+Autonomous offload remains `not_implemented`.
 
 ### Metrics
 
@@ -916,12 +931,12 @@ curl localhost:8000/api/v1/runtime
 Returns bounded `execution_mode` metadata, `coordination_status`,
 `background_deferred`, active generation/lease counts,
 `generation_slots`, the metrics aggregates, the latest telemetry
-snapshot (`null` fields = unknown/unavailable), Ollama inspection
-state when available, and the offload block above. No paths,
+snapshot (`null` fields = unknown/unavailable), embedded
+generation-runtime lifecycle state, and the offload block above. No paths,
 environment values, secrets, or content; no model loads; not a
-prerequisite for liveness/readiness. Adaptive transitions are not
-implemented in 7A — Phase 7B will add calibrated profiles and
-request-boundary transitions only.
+prerequisite for liveness/readiness. Autonomous transitions are
+not implemented; manual verified profiles apply at idle
+request-boundary transitions only (Phase 7B).
 
 ### Known 6B limitation (documented, pre-release fix required)
 
@@ -935,40 +950,41 @@ Verification status: unit tests cover telemetry/GPU failure modes,
 lease semantics across two connections, generation lease lifecycles
 on all terminal paths, gate defer/resume, and the runtime endpoint
 with fake providers only. The two-process smoke is opt-in
-(`RAGBOT_TWO_PROCESS_SMOKE=1`) and passed when run; the guarded
-live `/api/ps` integration test self-skips without a reachable
-Ollama. **Live GPU/Ollama inspection behavior remains unverified.**
+(`RAGBOT_TWO_PROCESS_SMOKE=1`) and passed when run; guarded live
+embedded-bundle integration tests self-skip without verified
+artifacts. **Live GPU inspection behavior remains unverified.**
 
 ## Manual offload profiles & benchmarks (Phase 7B)
 
 Phase 7B adds the verified profile catalog for later adaptive
 offloading. It is **manual and operator-driven only**: no
 autonomous profile selection, no continuous layer adjustment, no
-live migration during generation, no Ollama restart/reload, and no
-acceleration claim from device detection. Autonomous adaptation
+live migration during generation, no profile change mid-generation
+(launch changes restart the owned sidecar at the idle barrier), and
+no acceleration claim from device detection. Autonomous adaptation
 remains a later phase (7C).
 
-### Provider capabilities — what Ollama can honestly do
+### Provider capabilities — what the embedded llama.cpp adapter can honestly do
 
 `ragbot/runtime/capabilities.py` defines the contract (placement
 management, explicit generation-option support, GPU-layer request
 support, explicit layer control, placement inspection, apply
 boundary, model reload, catalog verification, layer-count
-metadata). For the Ollama adapter the honest stance is:
-placement is **provider-managed**; deterministic arbitrary layer
-counts are **unsupported** (`explicit_layer_control =
-"unsupported"`); GPU-layer requests are never sent (`num_gpu`,
-`num_thread`, `main_gpu`, `tensor_split` are never passed);
-placement inspection is unavailable. `/api/ps` and `size_vram`
-never reveal a layer count or CPU/GPU split, and a requested
-option is never reported as observed placement. The only profiles
-the Ollama adapter can represent are `provider_default` with
-allowlisted generation options (`num_ctx`, `num_predict`,
-`temperature`), applied per request. `cpu_requested` /
-`explicit_gpu_layers` profiles exist in the model but are rejected
-for Ollama with an actionable unsupported error — never silently
-mapped to default. (Ollama may use the GPU internally by default;
-we neither control nor claim that.)
+metadata). For the embedded adapter (`LlamaCppAdapter`,
+`provider_id="embedded_llamacpp"`) the honest stance is:
+placement is **explicit** via launch options owned by the
+supervisor; deterministic layer counts are supported at the
+**restart boundary** (`explicit_layer_control="supported"`,
+`apply_boundary="restart"`) — never mid-generation; GPU-layer
+requests are expressible but the CPU-safe default profile requests
+`0`; placement inspection is unavailable, so observed placement
+stays `unknown` unless genuinely verified. Profiles the adapter
+can represent are `provider_default`, `cpu_requested`, and
+`explicit_gpu_layers` with allowlisted options (`num_ctx`,
+`num_predict`, `temperature`, `batch_size`, `micro_batch_size`,
+`n_gpu_layers`, `mmap`); `provider_managed_gpu` requests are
+rejected. Historical Ollama profiles/benchmarks are preserved but
+stale/ineligible after migration v8 and can never be applied.
 
 ### Profiles, identity, and verification states
 
@@ -997,7 +1013,7 @@ python -m ragbot.offload_admin activate --profile <id>
 ```
 
 Benchmarking requires `--allow-model-inference`, the exact
-configured model already installed (never pulled), a fixed
+verified runtime bundle (artifacts are never downloaded), a fixed
 synthetic prompt (never user content), a bounded wait for
 foreground idleness coordinated through the 7A interactive lease,
 and it never activates the profile. Metrics per run: warmup vs
@@ -1019,23 +1035,22 @@ refused). The API applies the profile atomically at the next idle
 request boundary: new admissions are gated while active
 generations drain (bounded by
 `RAG_PROFILE_TRANSITION_WAIT_SECONDS`), background work is deferred
-via the coordination lease, options are applied per-request, and
+via the coordination lease, generation options apply per request
+(launch changes restart the sidecar), and
 failure restores the previous profile with a latched, bounded
 error. Requests arriving mid-transition wait boundedly, then
 receive `409 runtime_transitioning`. Options never change
 mid-stream; a request always finishes under its starting profile.
-The application tracks only its own requests — external Ollama
-clients are outside its control. No model is loaded/unloaded/
-reloaded by any of this (Ollama has no supported reload operation
-here), and documents/chunks/indexes/chats are never modified by
-transitions.
+The supervisor owns the single sidecar process — nothing external
+can be serving the model. Documents/chunks/indexes/chats are never
+modified by transitions.
 
 ### Diagnostics
 
 `GET /api/v1/runtime` `offload` block: provider capabilities,
 `explicit_layer_control`, active profile (id/kind/state/
-experimental), requested options, observed placement (unknown for
-Ollama), compatible verified-profile count, last benchmark,
+experimental), requested options, observed placement (unknown
+unless verified), compatible verified-profile count, last benchmark,
 transition state + last error, and
 `autonomous_controller: "not_implemented"`. No arbitrary option
 submission, load/unload controls, shell, paths, or secrets.

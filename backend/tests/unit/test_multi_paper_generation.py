@@ -104,6 +104,8 @@ def default_notes_handler(prompt: str) -> str:
 class ScriptedModel:
     """GenerationProvider fake dispatching on prompt kind."""
 
+    model_id = "fake-qwen:2b"
+
     def __init__(
         self,
         *,
@@ -554,7 +556,9 @@ def test_client_request_conflict_on_different_payload(env: Any) -> None:
 
 
 def test_missing_model_is_409_and_search_still_works(env: Any) -> None:
-    _install_mp(env, ScriptedModel(), settings=replace(env.settings, llm_model=None))
+    unconfigured = ScriptedModel()
+    unconfigured.model_id = None  # type: ignore[assignment]
+    _install_mp(env, unconfigured, settings=env.settings)
     chat_id = _chat(env.client)
     status, _events, body = _answer(env, chat_id, client_request_id="mp-nomodel")
     assert status == 409
@@ -1058,7 +1062,7 @@ def test_read_only_documents_and_index(env: Any) -> None:
 
 def test_direct_endpoints_unchanged(env: Any) -> None:
     # Point the evidence endpoint at the fake-backed service too
-    # (the lifespan one wraps the real Ollama/Qdrant clients).
+    # (the lifespan one wraps the real embedded/Qdrant clients).
     env.app.state.multi_paper_evidence_service = env.evidence
     search = env.client.post("/api/v1/search", json={"query": "calibration"})
     assert search.status_code == 200

@@ -10,7 +10,8 @@ before any ``ready`` write.
 
 Availability behaviour (explicit, by design):
 
-* Ollama/Qdrant unreachable *before* a job's first transition: the
+* Embedded embedding provider/Qdrant unavailable *before* a job's
+  first transition: the
   pass defers — the lease is released, job+document stay
   ``awaiting_indexing``, a warning is logged, and the next pass
   retries. Imports/parsing are unaffected; the API keeps working.
@@ -45,7 +46,7 @@ from ragbot.ingestion.indexing import (
     LeaseLostError,
 )
 from ragbot.providers.base import EmbeddingProvider
-from ragbot.providers.ollama import OllamaClient
+from ragbot.providers.embedding import build_embedding_provider
 from ragbot.providers.qdrant import QdrantVectorIndex, VectorIndexProvider
 from ragbot.runtime.leases import BackgroundGate, LeaseBackgroundGate
 from ragbot.runtime.metrics import RuntimeMetrics
@@ -83,9 +84,7 @@ class IndexingWorker:
         self._settings = settings
         self._documents = DocumentRepository(database)
         self._jobs = IngestionJobRepository(database)
-        self._embedder = embedder or OllamaClient(
-            settings, timeout=settings.embedding_timeout_seconds
-        )
+        self._embedder = embedder or build_embedding_provider(settings)
         self._vector_index = vector_index or QdrantVectorIndex(
             settings, timeout=settings.qdrant_timeout_seconds
         )

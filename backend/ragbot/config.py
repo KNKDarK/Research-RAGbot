@@ -5,10 +5,13 @@ Default RAG Configuration sections of the target README.
 
 Safety properties enforced here:
 
-* No Ollama model tag is invented or defaulted: ``llm_model`` has no
-  default, placeholder values from documentation examples are rejected,
-  and the exact locally configured tag must be supplied via
-  ``RAG_LLM_MODEL`` (see ``Settings.require_llm_model``).
+* No generation/embedding model is invented or defaulted: the
+  app-managed embedded bundle (manifest + hash-verified artifacts
+  under ``RAG_RUNTIME_BUNDLE_DIR``) is the only source of model
+  identity. Absent/invalid artifacts fail closed with
+  ``MODEL_ARTIFACT_BLOCKED`` / ``EMBEDDING_ARTIFACT_BLOCKED`` — never
+  a download, remote API, or test-fake fallback. Legacy Ollama
+  environment variables are not interpreted.
 * Importing or constructing settings has no side effects: nothing is
   written to the environment (e.g. no ``HSA_OVERRIDE_GFX_VERSION`` or
   other GPU overrides), no directories are created, and no network
@@ -44,10 +47,8 @@ class ExecutionMode(StrEnum):
     GPU_PREFERRED = "gpu-preferred"
 
 
-_DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 _DEFAULT_QDRANT_URL = "http://127.0.0.1:6333"
 _COLLECTION_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-_PLACEHOLDER_PREFIXES = ("replace_with", "your_", "<")
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
 
@@ -76,8 +77,6 @@ def _require_positive(field: str, value: int, *, allow_zero: bool = False) -> No
 class Settings:
     """Validated backend settings. Construct directly or via ``from_env``."""
 
-    llm_model: str | None = None
-    embed_model: str = "bge-m3"
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
     # Phase 5B: reranking is opt-in (conservative default OFF). The
     # pre-5B default True was inert (nothing consumed the flag);
@@ -91,15 +90,14 @@ class Settings:
     reranker_model_path: str | None = None
     rerank_batch_size: int = 4
     rerank_concurrency: int = 1
-    runtime_provider: str = "ollama"
     execution_mode: ExecutionMode = ExecutionMode.AUTO
     environment: str = "development"
     bind_host: str = "127.0.0.1"
     api_port: int = 8000
-    ollama_url: str = _DEFAULT_OLLAMA_URL
     qdrant_url: str = _DEFAULT_QDRANT_URL
-    num_ctx: int = 8192
-    num_predict: int = 1024
+    # Embedded CPU profile (§2 of the migration spec).
+    num_ctx: int = 4096
+    num_predict: int = 768
     temperature: float = 0.1
     child_chunk_size: int = 350
     child_chunk_overlap: int = 50
@@ -151,6 +149,19 @@ class Settings:
     # Phase 7B: bounded wait (seconds) for profile transitions and
     # for generation admission while a transition is in progress.
     profile_transition_wait_seconds: float = 60.0
+    # Embedded llama.cpp sidecar lifecycle. Idle unload: 0 disables
+    # unloading explicitly; positive values must be >= 10s so an
+    # accidentally tiny value cannot thrash the sidecar.
+    llama_idle_unload_seconds: float = 120.0
+    llama_startup_timeout_seconds: float = 120.0
+    llama_shutdown_timeout_seconds: float = 10.0
+    llama_max_restart_attempts: int = 3
+    llama_batch_size: int = 128
+    llama_micro_batch_size: int = 32
+    llama_mmap_enabled: bool = True
+    # Explicit CPU thread override; None = auto-detect (physical
+    # cores minus reserve, clamped; see runtime.supervisor).
+    cpu_threads: int | None = None
     ingestion_workers: int = 1
     ingestion_lease_seconds: int = 120
     ingestion_poll_interval_seconds: float = 1.0
@@ -181,26 +192,11 @@ class Settings:
     database_path: Path | None = None
     files_dir: Path | None = None
     runtime_dir: Path | None = None
+    runtime_bundle_dir: Path | None = None
 
     def __post_init__(self) -> None:
-        # --- generation model: never invented, never a placeholder ---
-        if self.llm_model is not None:
-            model = self.llm_model.strip()
-            if not model:
-                object.__setattr__(self, "llm_model", None)
-            elif model.lower().startswith(_PLACEHOLDER_PREFIXES):
-                raise ConfigurationError(
-                    "RAG_LLM_MODEL is a documentation placeholder, not a real "
-                    "model tag. Set it to the exact tag shown by `ollama list` "
-                    "for a model installed on this machine."
-                )
-            else:
-                object.__setattr__(self, "llm_model", model)
-
         for field_name in (
-            "embed_model",
             "reranker_model",
-            "runtime_provider",
             "environment",
             "bind_host",
             "log_level",
@@ -226,9 +222,6 @@ class Settings:
                     f"got {self.execution_mode!r}"
                 ) from exc
 
-        object.__setattr__(
-            self, "ollama_url", _validate_url("ollama_url", self.ollama_url)
-        )
         object.__setattr__(
             self, "qdrant_url", _validate_url("qdrant_url", self.qdrant_url)
         )
@@ -275,6 +268,59 @@ class Settings:
                 "profile_transition_wait_seconds must be in (0, 600], "
                 f"got {self.profile_transition_wait_seconds}"
             )
+        idle = self.llama_idle_unload_seconds
+        if isinstance(idle, bool) or not isinstance(idle, (int, float)):
+            raise ConfigurationError(
+                f"llama_idle_unload_seconds must be a number, got {idle!r}"
+            )
+        if not (idle == 0 or 10.0 <= idle <= 86400.0):
+            raise ConfigurationError(
+                "llama_idle_unload_seconds must be 0 (disable idle "
+                f"unloading) or within [10, 86400], got {idle!r}"
+            )
+        object.__setattr__(self, "llama_idle_unload_seconds", float(idle))
+        for _name, _value, _hi in (
+            (
+                "llama_startup_timeout_seconds",
+                self.llama_startup_timeout_seconds,
+                600.0,
+            ),
+            (
+                "llama_shutdown_timeout_seconds",
+                self.llama_shutdown_timeout_seconds,
+                120.0,
+            ),
+        ):
+            if (
+                isinstance(_value, bool)
+                or not isinstance(_value, (int, float))
+                or not 0 < _value <= _hi
+            ):
+                raise ConfigurationError(
+                    f"{_name} must be in (0, {_hi:g}], got {_value!r}"
+                )
+            object.__setattr__(self, _name, float(_value))
+        if (
+            isinstance(self.llama_max_restart_attempts, bool)
+            or not isinstance(self.llama_max_restart_attempts, int)
+            or not 0 <= self.llama_max_restart_attempts <= 10
+        ):
+            raise ConfigurationError(
+                "llama_max_restart_attempts must be an integer in [0, 10], "
+                f"got {self.llama_max_restart_attempts!r}"
+            )
+        if self.cpu_threads is not None and (
+            isinstance(self.cpu_threads, bool)
+            or not isinstance(self.cpu_threads, int)
+            or not 1 <= self.cpu_threads <= 1024
+        ):
+            raise ConfigurationError(
+                f"cpu_threads must be an integer in [1, 1024], got {self.cpu_threads!r}"
+            )
+        if not isinstance(self.llama_mmap_enabled, bool):
+            raise ConfigurationError(
+                f"llama_mmap_enabled must be a boolean, got {self.llama_mmap_enabled!r}"
+            )
         if self.multi_paper_min_papers > self.multi_paper_max_papers:
             raise ConfigurationError(
                 "multi_paper_min_papers must be <= multi_paper_max_papers, "
@@ -292,7 +338,12 @@ class Settings:
                 f"local CPU inference), got {self.rerank_concurrency}"
             )
         object.__setattr__(self, "data_dir", Path(self.data_dir).expanduser())
-        for field_name in ("database_path", "files_dir", "runtime_dir"):
+        for field_name in (
+            "database_path",
+            "files_dir",
+            "runtime_dir",
+            "runtime_bundle_dir",
+        ):
             value = getattr(self, field_name)
             if value is not None:
                 object.__setattr__(self, field_name, Path(value).expanduser())
@@ -359,6 +410,8 @@ class Settings:
             "runtime_telemetry_history_size",
             "interactive_lease_ttl_seconds",
             "interactive_lease_heartbeat_seconds",
+            "llama_batch_size",
+            "llama_micro_batch_size",
             "ingestion_workers",
             "ingestion_lease_seconds",
             "ingestion_max_attempts",
@@ -463,10 +516,33 @@ class Settings:
             return Path(self.runtime_dir)
         return self.app_data_dir / "runtime"
 
+    @property
+    def resolved_runtime_bundle_dir(self) -> Path:
+        """App-managed embedded bundle root (manifest + artifacts).
+
+        Defaults to ``<data_dir>/runtime-bundle``; override with
+        ``RAG_RUNTIME_BUNDLE_DIR`` to point at an explicitly supplied
+        offline bundle. Construction creates nothing.
+        """
+        if self.runtime_bundle_dir is not None:
+            return Path(self.runtime_bundle_dir)
+        return self.app_data_dir / "runtime-bundle"
+
     def _validate_directory_layout(self) -> None:
         database = self.resolved_database_path.absolute()
         files = self.resolved_files_dir.absolute()
         runtime = self.resolved_runtime_dir.absolute()
+        bundle = self.resolved_runtime_bundle_dir.absolute()
+        if (
+            bundle in (files, runtime)
+            or bundle in files.parents
+            or bundle in runtime.parents
+            or files in bundle.parents
+            or runtime in bundle.parents
+        ):
+            raise ConfigurationError(
+                "runtime_bundle_dir must be disjoint from files_dir/runtime_dir"
+            )
         if database in (files, runtime):
             raise ConfigurationError(
                 "database_path must be a file path, not the files/runtime directory"
@@ -481,15 +557,9 @@ class Settings:
                 "(reserved for content-addressed original files)"
             )
 
-    def require_llm_model(self) -> str:
-        """Return the exact configured generation model tag or fail clearly."""
-        if not self.llm_model:
-            raise ConfigurationError(
-                "No generation model configured. Set RAG_LLM_MODEL to the "
-                "exact tag reported by `ollama list` on this machine; this "
-                "application does not invent or default a model tag."
-            )
-        return self.llm_model
+    def require_runtime_bundle_dir(self) -> Path:
+        """Return the resolved embedded-bundle root (may not exist)."""
+        return self.resolved_runtime_bundle_dir
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -541,13 +611,6 @@ class Settings:
                 f"{name} must be a boolean (true/false), got {raw!r}"
             )
 
-        # Target name RAG_OLLAMA_URL wins; legacy OLLAMA_HOST (used by
-        # engine.py) is honoured as a fallback so existing local setups
-        # keep working during migration.
-        ollama_url = (
-            get_str("RAG_OLLAMA_URL") or get_str("OLLAMA_HOST") or _DEFAULT_OLLAMA_URL
-        )
-
         raw_mode = get_str("RAG_EXECUTION_MODE", ExecutionMode.AUTO.value)
         assert raw_mode is not None  # narrowed by the default above
         try:
@@ -559,8 +622,6 @@ class Settings:
             ) from exc
 
         return cls(
-            llm_model=get_str("RAG_LLM_MODEL"),
-            embed_model=get_str("RAG_EMBED_MODEL", "bge-m3") or "bge-m3",
             reranker_model=(
                 get_str("RAG_RERANKER_MODEL", "BAAI/bge-reranker-v2-m3")
                 or "BAAI/bge-reranker-v2-m3"
@@ -569,16 +630,14 @@ class Settings:
             reranker_model_path=(get_str("RAG_RERANKER_MODEL_PATH", "") or None),
             rerank_batch_size=get_int("RAG_RERANK_BATCH_SIZE", 4),
             rerank_concurrency=get_int("RAG_RERANK_CONCURRENCY", 1),
-            runtime_provider=get_str("RAG_RUNTIME_PROVIDER", "ollama") or "ollama",
             execution_mode=execution_mode,
             environment=get_str("RAG_ENV", "development") or "development",
             bind_host=get_str("RAG_BIND_HOST", "127.0.0.1") or "127.0.0.1",
             api_port=get_int("RAG_API_PORT", 8000),
-            ollama_url=ollama_url,
             qdrant_url=get_str("RAG_QDRANT_URL", _DEFAULT_QDRANT_URL)
             or _DEFAULT_QDRANT_URL,
-            num_ctx=get_int("RAG_NUM_CTX", 8192),
-            num_predict=get_int("RAG_NUM_PREDICT", 1024),
+            num_ctx=get_int("RAG_NUM_CTX", 4096),
+            num_predict=get_int("RAG_NUM_PREDICT", 768),
             temperature=get_float("RAG_TEMPERATURE", 0.1),
             child_chunk_size=get_int("RAG_CHILD_CHUNK_SIZE", 350),
             child_chunk_overlap=get_int("RAG_CHILD_CHUNK_OVERLAP", 50),
@@ -630,6 +689,18 @@ class Settings:
             profile_transition_wait_seconds=get_float(
                 "RAG_PROFILE_TRANSITION_WAIT_SECONDS", 60.0
             ),
+            llama_idle_unload_seconds=get_float("RAG_LLAMA_IDLE_UNLOAD_SECONDS", 120.0),
+            llama_startup_timeout_seconds=get_float(
+                "RAG_LLAMA_STARTUP_TIMEOUT_SECONDS", 120.0
+            ),
+            llama_shutdown_timeout_seconds=get_float(
+                "RAG_LLAMA_SHUTDOWN_TIMEOUT_SECONDS", 10.0
+            ),
+            llama_max_restart_attempts=get_int("RAG_LLAMA_MAX_RESTART_ATTEMPTS", 3),
+            llama_batch_size=get_int("RAG_LLAMA_BATCH_SIZE", 128),
+            llama_micro_batch_size=get_int("RAG_LLAMA_MICRO_BATCH_SIZE", 32),
+            llama_mmap_enabled=get_bool("RAG_LLAMA_MMAP_ENABLED", True),
+            cpu_threads=(get_int("RAG_CPU_THREADS", 0) or None),
             generation_timeout_seconds=get_float(
                 "RAG_GENERATION_TIMEOUT_SECONDS", 120.0
             ),
@@ -667,5 +738,8 @@ class Settings:
             files_dir=Path(value) if (value := get_str("RAG_FILES_DIR")) else None,
             runtime_dir=(
                 Path(value) if (value := get_str("RAG_RUNTIME_DIR")) else None
+            ),
+            runtime_bundle_dir=(
+                Path(value) if (value := get_str("RAG_RUNTIME_BUNDLE_DIR")) else None
             ),
         )

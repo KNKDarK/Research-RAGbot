@@ -1,7 +1,7 @@
 """Live retrieval integration tests (marker: ``integration``).
 
 Run explicitly (``pytest -m integration``) on a machine with local
-Ollama and/or Qdrant already running. Every test self-skips when its
+a verified embedded bundle (embeddings) and/or Qdrant already running. Every test self-skips when its
 dependency is unreachable or the embedding model is not already
 installed — nothing is ever pulled or downloaded. Qdrant tests use
 only uniquely-named temporary collections/aliases and delete exactly
@@ -22,7 +22,6 @@ from ragbot.documents import DocumentOrigin
 from ragbot.ingestion.import_service import DocumentImportService
 from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import IngestionWorker
-from ragbot.providers.ollama import OllamaClient
 from ragbot.providers.qdrant import QdrantVectorIndex, VectorPoint
 from ragbot.retrieval.service import RetrievalService, build_fts_match_query
 from ragbot.storage.catalog import IndexManifestRepository
@@ -30,6 +29,7 @@ from ragbot.storage.database import Database
 from ragbot.storage.documents import DocumentRepository
 from ragbot.storage.files import ContentAddressedFileStore
 from ragbot.storage.states import DocumentStatus
+from tests.integration.embedded_live import require_embedding_bundle
 
 pytestmark = pytest.mark.integration
 
@@ -37,7 +37,7 @@ pytestmark = pytest.mark.integration
 def test_real_fts5_lexical_search_over_temp_sqlite(tmp_path: Path) -> None:
     """FTS5 + triggers + ready/version SQL filters on a real database."""
     database = Database(tmp_path / "state.sqlite3")
-    assert database.initialize() == 7
+    assert database.initialize() == 8
     with database.connection() as conn:
         conn.execute(
             "INSERT INTO documents (id, collection_id, original_filename, "
@@ -129,15 +129,10 @@ def test_real_end_to_end_dense_and_lexical_when_services_available(
             "RAG_QDRANT_COLLECTION_ALIAS": alias,
         }
     )
-    ollama = OllamaClient(settings, timeout=5.0)
+    embedder = require_embedding_bundle(settings)
     qdrant = QdrantVectorIndex(settings, timeout=5.0)
-    if not ollama.is_available() or not qdrant.is_available():
-        pytest.skip("local Ollama and/or Qdrant server is not reachable")
-    if not ollama.is_model_available(settings.embed_model):
-        pytest.skip(
-            f"embedding model {settings.embed_model!r} not installed locally; "
-            "not pulling it"
-        )
+    if not qdrant.is_available():
+        pytest.skip("local Qdrant server is not reachable")
     database = Database(settings.resolved_database_path)
     database.initialize(
         files_dir=settings.resolved_files_dir,
@@ -157,7 +152,7 @@ def test_real_end_to_end_dense_and_lexical_when_services_available(
         result = importer.import_path(source, origin=DocumentOrigin.UPLOADED)
         IngestionWorker(database, settings).run_until_idle()
         IndexingWorker(
-            database, settings, embedder=ollama, vector_index=qdrant
+            database, settings, embedder=embedder, vector_index=qdrant
         ).run_until_idle()
         document = DocumentRepository(database).get_document(result.document.id)
         assert document is not None
@@ -166,7 +161,7 @@ def test_real_end_to_end_dense_and_lexical_when_services_available(
         assert manifest is not None
         active_collection = manifest.collection_name
 
-        service = RetrievalService(database, settings, ollama, qdrant)
+        service = RetrievalService(database, settings, embedder, qdrant)
         outcome = service.search("zephyrquill turbine calibration")
         assert outcome.diagnostics.degraded is False
         assert outcome.count >= 1
@@ -174,6 +169,7 @@ def test_real_end_to_end_dense_and_lexical_when_services_available(
         assert outcome.evidence[0].document_id == result.document.id
         assert "zephyrquill" in outcome.evidence[0].text.lower()
     finally:
+        embedder.close()
         # Deleting the collection removes its (test-unique) alias too.
         if active_collection is not None:
             with contextlib.suppress(Exception):

@@ -25,10 +25,13 @@ def test_defaults_are_cpu_safe_loopback_and_documented() -> None:
     assert settings.bind_host == "127.0.0.1"
     assert settings.api_port == 8000
     assert settings.execution_mode is ExecutionMode.AUTO
-    assert settings.embed_model == "bge-m3"
+    assert settings.resolved_runtime_bundle_dir == Path("data/runtime-bundle")
+    assert settings.llama_idle_unload_seconds == 120.0
+    assert settings.llama_batch_size == 128
+    assert settings.llama_micro_batch_size == 32
     assert settings.reranker_model == "BAAI/bge-reranker-v2-m3"
-    assert settings.num_ctx == 8192
-    assert settings.num_predict == 1024
+    assert settings.num_ctx == 4096
+    assert settings.num_predict == 768
     assert settings.temperature == 0.1
     assert settings.child_chunk_size == 350
     assert settings.child_chunk_overlap == 50
@@ -45,38 +48,32 @@ def test_defaults_are_cpu_safe_loopback_and_documented() -> None:
     assert settings.data_dir == Path("data")
 
 
-def test_no_llm_model_is_invented_by_default() -> None:
+def test_no_model_bundle_is_invented_by_default() -> None:
     settings = Settings.from_env({})
-    assert settings.llm_model is None
-    with pytest.raises(ConfigurationError, match="ollama list"):
-        settings.require_llm_model()
+    # No model identity is invented: the bundle root is a location to
+    # supply verified artifacts, never a default model.
+    assert settings.resolved_runtime_bundle_dir == Path("data/runtime-bundle")
 
 
-def test_exact_local_llm_tag_from_env_is_used_verbatim() -> None:
-    settings = Settings.from_env({"RAG_LLM_MODEL": f"  {FIXTURE_LLM_TAG}  "})
-    assert settings.require_llm_model() == FIXTURE_LLM_TAG
+def test_bundle_dir_from_env_is_used_verbatim(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    settings = Settings.from_env({"RAG_RUNTIME_BUNDLE_DIR": f"  {bundle}  "})
+    assert settings.resolved_runtime_bundle_dir == bundle
 
 
-@pytest.mark.parametrize(
-    "placeholder",
-    ["replace_with_exact_local_qwen_3_5_2b_tag", "your_exact_qwen_model_tag"],
-)
-def test_placeholder_llm_tags_are_rejected(placeholder: str) -> None:
-    with pytest.raises(ConfigurationError, match="placeholder"):
-        Settings.from_env({"RAG_LLM_MODEL": placeholder})
-
-
-def test_ollama_url_precedence_and_legacy_fallback() -> None:
-    legacy_only = Settings.from_env({"OLLAMA_HOST": "http://localhost:9999/"})
-    assert legacy_only.ollama_url == "http://localhost:9999"
-
-    both = Settings.from_env(
+def test_legacy_provider_env_vars_are_ignored() -> None:
+    # Old external-provider variables must never be interpreted as
+    # embedded bundle settings or used as hidden fallbacks.
+    settings = Settings.from_env(
         {
+            "RAG_LLM_MODEL": "replace_with_exact_local_qwen_3_5_2b_tag",
+            "RAG_EMBED_MODEL": "bge-m3",
+            "RAG_OLLAMA_URL": "ftp://localhost:11434",
             "OLLAMA_HOST": "http://localhost:9999",
-            "RAG_OLLAMA_URL": "http://127.0.0.1:11434/",
         }
     )
-    assert both.ollama_url == "http://127.0.0.1:11434"
+    assert settings.resolved_runtime_bundle_dir == Path("data/runtime-bundle")
+    assert settings.num_ctx == 4096
 
 
 @pytest.mark.parametrize(
@@ -89,7 +86,8 @@ def test_ollama_url_precedence_and_legacy_fallback() -> None:
         ({"RAG_EXECUTION_MODE": "turbo"}, "RAG_EXECUTION_MODE"),
         ({"RAG_RERANKER_ENABLED": "maybe"}, "RAG_RERANKER_ENABLED"),
         ({"RAG_QDRANT_URL": "qdrant.local"}, "qdrant_url"),
-        ({"RAG_OLLAMA_URL": "ftp://localhost:11434"}, "ollama_url"),
+        ({"RAG_LLAMA_IDLE_UNLOAD_SECONDS": "5"}, "llama_idle_unload_seconds"),
+        ({"RAG_LLAMA_IDLE_UNLOAD_SECONDS": "-1"}, "llama_idle_unload_seconds"),
         (
             {"RAG_CHILD_CHUNK_SIZE": "100", "RAG_CHILD_CHUNK_OVERLAP": "100"},
             "child_chunk_overlap",
@@ -107,6 +105,11 @@ def test_invalid_env_values_raise_configuration_error(
 ) -> None:
     with pytest.raises(ConfigurationError, match=match):
         Settings.from_env(env)
+
+
+def test_idle_unload_zero_disables_explicitly() -> None:
+    settings = Settings.from_env({"RAG_LLAMA_IDLE_UNLOAD_SECONDS": "0"})
+    assert settings.llama_idle_unload_seconds == 0.0
 
 
 def test_boolean_and_execution_mode_parsing() -> None:
@@ -128,18 +131,16 @@ def test_importing_backend_modules_sets_no_gpu_env_overrides() -> None:
     env = {
         key: value
         for key, value in os.environ.items()
-        if key
-        not in {"HSA_OVERRIDE_GFX_VERSION", "OLLAMA_NUM_GPU", "OLLAMA_GPU_OVERHEAD"}
+        if key not in {"HSA_OVERRIDE_GFX_VERSION"}
     }
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import os, ragbot.config, ragbot.providers.ollama;"
+                "import os, ragbot.config, ragbot.providers.llama_cpp, ragbot.runtime.supervisor;"
                 "assert 'HSA_OVERRIDE_GFX_VERSION' not in os.environ;"
-                "assert 'OLLAMA_NUM_GPU' not in os.environ;"
-                "assert 'OLLAMA_GPU_OVERHEAD' not in os.environ"
+                "assert 'RAGBOT_INSTANCE_ID' not in os.environ"
             ),
         ],
         cwd=BACKEND_ROOT,
@@ -264,8 +265,8 @@ def test_indexing_settings_defaults_and_env_overrides() -> None:
     assert overridden.embedding_batch_size == 16
     assert overridden.qdrant_upsert_batch_size == 128
     assert overridden.qdrant_collection_alias == "my_chunks"
-    # Indexing never depends on the generation model tag.
-    assert overridden.llm_model is None
+    # Indexing never depends on a generation bundle.
+    assert overridden.resolved_runtime_bundle_dir == Path("data/runtime-bundle")
 
 
 @pytest.mark.parametrize(
@@ -339,11 +340,11 @@ def test_generation_defaults() -> None:
     settings = Settings.from_env({})
     assert settings.generation_slots == 1
     assert settings.generation_timeout_seconds == 120.0
-    assert settings.num_ctx == 8192
-    assert settings.num_predict == 1024
+    assert settings.num_ctx == 4096
+    assert settings.num_predict == 768
     assert settings.temperature == 0.1
-    # Generation config stays optional for startup/indexing/search.
-    assert settings.llm_model is None
+    # Generation bundle stays optional for startup/indexing/search.
+    assert settings.resolved_runtime_bundle_dir == Path("data/runtime-bundle")
 
 
 def test_generation_settings_from_env() -> None:

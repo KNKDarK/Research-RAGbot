@@ -12,7 +12,8 @@ under transactional leases — kill this process at any point and the
 next worker resumes from the database (stale-lease recovery plus
 index-activation reconciliation at startup).
 
-With Ollama and/or Qdrant unavailable, parsing keeps working and
+With the embedded embedding provider and/or Qdrant unavailable,
+parsing keeps working and
 indexing defers explicitly (documents stay ``awaiting_indexing``);
 the API is unaffected either way.
 """

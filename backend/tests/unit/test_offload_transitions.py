@@ -362,7 +362,7 @@ def test_startup_restore_verified_only(world: Any, tmp_path: Path) -> None:
     assert _applied(restored_exp) is None
 
     # Incompatible context (different num_ctx) is not restored.
-    other_settings = _settings(tmp_path, RAG_NUM_CTX="4096")
+    other_settings = _settings(tmp_path, RAG_NUM_CTX="8192")
     kv.set("offload.active_profile_id", verified.id)
     kv.set("offload.active_profile_experimental", False)
     restored_incompat = _coordinator(

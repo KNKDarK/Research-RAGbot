@@ -1,7 +1,7 @@
 """API foundation tests: health, readiness, lifespan, error envelope.
 
-All tests run with temporary directories/databases and no Ollama,
-Qdrant, or GPU present — external services must be reported honestly
+All tests run with temporary directories/databases and no model
+bundle, Qdrant, or GPU present — services must be reported honestly
 (``not_initialized`` before lifespan, ``unavailable`` when probed and
 unreachable), never as ready from configuration alone.
 """
@@ -9,7 +9,7 @@ unreachable), never as ready from configuration alone.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import ClassVar
+from types import SimpleNamespace
 
 import pytest
 from fastapi import Request
@@ -42,7 +42,7 @@ def test_readiness_before_initialization_reports_uninitialized(
     body = response.json()
     assert body["status"] == "not_ready"
     assert body["dependencies"]["sqlite"]["status"] == "not_initialized"
-    assert body["dependencies"]["ollama"]["status"] == "not_initialized"
+    assert body["dependencies"]["embedding"]["status"] == "not_initialized"
     assert body["dependencies"]["qdrant"]["status"] == "not_initialized"
     # Nothing was created on disk merely by constructing the app.
     assert not (tmp_path / "appdata").exists()
@@ -51,12 +51,12 @@ def test_readiness_before_initialization_reports_uninitialized(
 def test_readiness_after_lifespan_reports_sqlite_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Phase 3: readiness now *probes* Ollama/Qdrant live instead of
-    # reporting not_initialized. Patch the probes so the test is
+    # Readiness probes Qdrant live; patch the probe so the test is
     # independent of whatever happens to run on the test machine.
+    # The embedded bundle is absent in the temp app-data dir, so
+    # generation/embedding report blocked honestly.
     import ragbot.api.health as health_module
 
-    monkeypatch.setattr(health_module, "_ollama_available", lambda settings: False)
     monkeypatch.setattr(health_module, "_qdrant_available", lambda settings: False)
     settings = _settings(tmp_path)
     app = create_app(settings)
@@ -67,12 +67,12 @@ def test_readiness_after_lifespan_reports_sqlite_only(
         assert body["status"] == "ready"
         sqlite_dep = body["dependencies"]["sqlite"]
         assert sqlite_dep["status"] == "ready"
-        assert sqlite_dep["schema_version"] == 7
+        assert sqlite_dep["schema_version"] == 8
         assert sqlite_dep["database_name"] == "ragbot.sqlite3"
         # Probed, unreachable here: reported honestly as unavailable,
         # never as ready from configuration alone. Overall readiness
         # stays SQLite-based so imports/status keep working.
-        assert body["dependencies"]["ollama"]["status"] == "unavailable"
+        assert body["dependencies"]["embedding"]["status"] == "blocked"
         assert body["dependencies"]["qdrant"]["status"] == "unavailable"
         # No index has been activated in this fresh database yet.
         assert body["dependencies"]["index"]["status"] == "not_initialized"
@@ -145,61 +145,42 @@ def test_startup_shutdown_twice_against_same_database(tmp_path: Path) -> None:
             assert client.get("/api/v1/health/ready").status_code == 200
 
 
-def _generation_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **env: str
-) -> str:
+def _generation_status(tmp_path: Path, supervisor: object = None) -> str:
     import ragbot.api.health as health_module
 
-    settings = Settings.from_env({"RAG_APP_DATA_DIR": str(tmp_path / "appdata"), **env})
-    return health_module._generation_capability(settings).status
+    settings = _settings(tmp_path)
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                settings=settings,
+                embedded_supervisor=supervisor,
+                embedding_provider=None,
+            )
+        )
+    )
+    return health_module._generation_capability(request).status  # type: ignore[arg-type]
 
 
-class _FakeCatalogClient:
-    """OllamaClient stand-in for generation-capability probes."""
+class _StubSupervisor:
+    """Supervisor stand-in for generation-capability probes."""
 
-    available: ClassVar[bool] = True
-    installed: ClassVar[list[str]] = []
-
-    def __init__(self, settings: Settings, timeout: float) -> None:
-        pass
-
-    def is_available(self) -> bool:
-        return self.available
-
-    def is_model_available(self, model: str) -> bool:
-        return model in self.installed
+    def __init__(self, *, artifact_ok: bool = True, state: str = "ready") -> None:
+        self.artifact_ok = artifact_ok
+        self.artifact_reasons: tuple[str, ...] = ("missing model.gguf",)
+        self.model_id = "fake-qwen:2b"
+        self.state = SimpleNamespace(value=state)
 
 
-def test_generation_capability_not_configured_without_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import ragbot.api.health as health_module
-
-    def boom(settings: Settings, timeout: float) -> None:
-        raise AssertionError("must not contact Ollama when unconfigured")
-
-    monkeypatch.setattr(health_module, "OllamaClient", boom)
-    assert _generation_status(tmp_path, monkeypatch) == "not_configured"
+def test_generation_capability_blocked_without_bundle(tmp_path: Path) -> None:
+    # No bundle in the temp app-data dir: blocked, never probed
+    # against an external model service.
+    assert _generation_status(tmp_path) == "blocked"
 
 
-def test_generation_capability_states(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import ragbot.api.health as health_module
-
-    monkeypatch.setattr(health_module, "OllamaClient", _FakeCatalogClient)
-    env = {"RAG_LLM_MODEL": "fake-qwen:2b"}
-
-    _FakeCatalogClient.available = False
-    assert _generation_status(tmp_path, monkeypatch, **env) == "unavailable"
-
-    _FakeCatalogClient.available = True
-    _FakeCatalogClient.installed = []
-    assert _generation_status(tmp_path, monkeypatch, **env) == "model_not_installed"
-
-    _FakeCatalogClient.installed = ["fake-qwen:2b"]
-    assert _generation_status(tmp_path, monkeypatch, **env) == "ready"
-
-    # Exact-tag semantics: a different tag is not "installed".
-    _FakeCatalogClient.installed = ["fake-qwen:2b-extra"]
-    assert _generation_status(tmp_path, monkeypatch, **env) == "model_not_installed"
+def test_generation_capability_states(tmp_path: Path) -> None:
+    assert _generation_status(tmp_path, _StubSupervisor(artifact_ok=False)) == "blocked"
+    assert (
+        _generation_status(tmp_path, _StubSupervisor(state="failed")) == "unavailable"
+    )
+    assert _generation_status(tmp_path, _StubSupervisor(state="ready")) == "ready"
+    assert _generation_status(tmp_path, _StubSupervisor(state="starting")) == "ready"

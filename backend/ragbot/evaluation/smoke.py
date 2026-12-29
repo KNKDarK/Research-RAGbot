@@ -43,7 +43,7 @@ from ragbot.ingestion.indexing import IndexingService
 from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import IngestionWorker
 from ragbot.providers.base import RerankerProvider
-from ragbot.providers.ollama import OllamaUnavailable
+from ragbot.providers.embedding import EmbeddingRuntimeUnavailable
 from ragbot.providers.qdrant import (
     CollectionInfo,
     QdrantError,
@@ -103,7 +103,7 @@ class SmokeEmbedder:
         self, texts: Sequence[str], *, batch_size: int | None = None
     ) -> list[list[float]]:
         if not self.available:
-            raise OllamaUnavailable("smoke fake embedder is unavailable")
+            raise EmbeddingRuntimeUnavailable("smoke fake embedder is unavailable")
         return [self._vector(text) for text in texts]
 
     def _vector(self, text: str) -> list[float]:
@@ -472,7 +472,6 @@ def build_smoke_fixture(root: str | Path, *, rerank: bool = False) -> SmokeFixtu
     root_path.mkdir(parents=True, exist_ok=True)
     settings = Settings(
         data_dir=root_path / "data",
-        embed_model=SMOKE_EMBED_MODEL,
         # Smaller chunks than production defaults so the tiny corpus
         # still yields several child chunks per document.
         child_chunk_size=150,
@@ -485,7 +484,7 @@ def build_smoke_fixture(root: str | Path, *, rerank: bool = False) -> SmokeFixtu
         files_dir=settings.resolved_files_dir,
         runtime_dir=settings.resolved_runtime_dir,
     )
-    embedder = SmokeEmbedder(model=settings.embed_model)
+    embedder = SmokeEmbedder()
     vector_index = SmokeVectorIndex()
 
     documents_dir = root_path / "docs"

@@ -2,21 +2,23 @@
 
 ``GET /api/v1/health`` is process liveness only: it touches no
 dependency and therefore returns ``ok`` whenever the process serves
-HTTP at all. It never contacts Ollama/Qdrant.
+HTTP at all. It never contacts Qdrant or the model sidecar.
 
 ``GET /api/v1/health/ready`` reports *actual* dependency states:
 
 * ``sqlite`` — initialized+migrated (application lifespan) or not;
-* ``ollama`` / ``qdrant`` — probed live (short timeout) once the
-  database is initialized: ``ready`` or ``unavailable`` (never
-  reported ready from configuration alone);
+* ``generation`` / ``embedding`` — embedded bundle + supervisor /
+  provider state from the lifespan (hash-verified at startup);
+  ``qdrant`` — probed live (short timeout) once the database is
+  initialized: ``ready`` or ``unavailable`` (never reported ready
+  from configuration alone);
 * ``index`` — indexing capability derived from the active manifest
   plus live probes: ``ready`` | ``unavailable`` | ``not_configured``
   | ``not_initialized`` | ``rebuild_required``.
 
 Overall readiness stays SQLite-based: degraded indexing capability
 is reported, but document import/status APIs keep working without
-Ollama/Qdrant. Before the lifespan runs (database uninitialized),
+the model bundle/Qdrant. Before the lifespan runs (database uninitialized),
 every dependency reports ``not_initialized`` and nothing is probed.
 """
 
@@ -30,9 +32,9 @@ from pydantic import BaseModel
 
 from ragbot.config import Settings
 from ragbot.ingestion.indexing import build_components
-from ragbot.providers.ollama import OllamaClient, OllamaError
 from ragbot.providers.qdrant import QdrantError, QdrantVectorIndex
 from ragbot.providers.reranking import LocalCrossEncoderReranker
+from ragbot.runtime.bundle import validate_bundle
 from ragbot.storage.catalog import IndexManifestRepository
 from ragbot.storage.database import fts5_available
 from ragbot.storage.records import IndexManifestStatus
@@ -43,10 +45,6 @@ router = APIRouter(prefix="/api/v1/health", tags=["health"])
 
 #: Budget for readiness probes (separate from provider data timeouts).
 PROBE_TIMEOUT_SECONDS = 2.0
-
-
-def _ollama_available(settings: Settings) -> bool:
-    return OllamaClient(settings, timeout=PROBE_TIMEOUT_SECONDS).is_available()
 
 
 def _qdrant_available(settings: Settings) -> bool:
@@ -86,7 +84,7 @@ def health() -> HealthResponse:
 
 
 def _index_capability(
-    request: Request, *, ollama_up: bool, qdrant_up: bool
+    request: Request, *, embedding_up: bool, qdrant_up: bool
 ) -> DependencyStatus:
     settings: Settings = request.app.state.settings
     database: Any = request.app.state.database
@@ -105,10 +103,10 @@ def _index_capability(
             ),
             index_version=active.index_version,
         )
-    if not (ollama_up and qdrant_up):
+    if not (embedding_up and qdrant_up):
         missing = ", ".join(
             name
-            for name, up in (("ollama", ollama_up), ("qdrant", qdrant_up))
+            for name, up in (("embedding", embedding_up), ("qdrant", qdrant_up))
             if not up
         )
         return DependencyStatus(
@@ -117,9 +115,22 @@ def _index_capability(
             index_version=active.index_version,
         )
     stored = active.metadata.get("components")
-    now = build_components(settings, dimension=active.vector_dimension).to_dict(
-        include_dimension=False
-    )
+    provider = getattr(request.app.state, "embedding_provider", None)
+    now = build_components(
+        settings,
+        dimension=active.vector_dimension,
+        embedding_provider=str(getattr(provider, "provider_name", "embedded_local")),
+        embedding_model=getattr(provider, "model_id", None),
+        input_serialization=str(
+            getattr(
+                provider,
+                "input_serialization",
+                "verbatim-text-v1",
+            )
+        ),
+        normalization=getattr(provider, "normalization", None),
+        embedding_extra=dict(getattr(provider, "fingerprint_extra", {}) or {}),
+    ).to_dict(include_dimension=False)
     stored_sans_dim = (
         {key: value for key, value in stored.items() if key != "dimension"}
         if isinstance(stored, dict)
@@ -155,32 +166,66 @@ def _index_capability(
     return DependencyStatus(status="ready", index_version=active.index_version)
 
 
-def _generation_capability(settings: Settings) -> DependencyStatus:
-    """Generation capability (Phase 4B); never gates overall readiness."""
-    model = (settings.llm_model or "").strip()
-    if not model:
-        return DependencyStatus(
-            status="not_configured",
-            detail=(
-                "RAG_LLM_MODEL is not set; generation is unavailable but "
-                "document/search APIs are unaffected"
-            ),
+def _generation_capability(request: Request) -> DependencyStatus:
+    """Embedded generation capability; never gates overall readiness.
+
+    Uses the lifespan supervisor's startup-validated artifact state.
+    Without a supervisor (defensive fallback), falls back to a
+    hash-free bundle presence check — readiness never launches the
+    sidecar or performs inference.
+    """
+    settings: Settings = request.app.state.settings
+    supervisor = getattr(request.app.state, "embedded_supervisor", None)
+    if supervisor is None:
+        validation = validate_bundle(
+            settings.resolved_runtime_bundle_dir, verify_hashes=False
         )
-    client = OllamaClient(settings, timeout=PROBE_TIMEOUT_SECONDS)
-    if not client.is_available():
-        return DependencyStatus(status="unavailable", detail="ollama unreachable")
-    try:
-        installed = client.is_model_available(model)
-    except OllamaError:
+        if validation.generation_ok:
+            return DependencyStatus(status="ready", detail="embedded bundle present")
+        detail = validation.generation.code or "MODEL_ARTIFACT_BLOCKED"
+        if validation.generation.reasons:
+            detail = f"{detail}: {validation.generation.reasons[0]}"
+        return DependencyStatus(status="blocked", detail=detail)
+    if not supervisor.artifact_ok:
+        detail = "MODEL_ARTIFACT_BLOCKED"
+        if supervisor.artifact_reasons:
+            detail = f"{detail}: {supervisor.artifact_reasons[0]}"
+        return DependencyStatus(status="blocked", detail=detail)
+    state = supervisor.state.value
+    model = supervisor.model_id or "configured model"
+    if state == "failed":
         return DependencyStatus(
-            status="unavailable", detail="model catalog probe failed"
+            status="unavailable",
+            detail=f"embedded runtime failed to start (model {model!r})",
         )
-    if not installed:
-        return DependencyStatus(
-            status="model_not_installed",
-            detail=f"model {model!r} is not installed locally (never auto-pulled)",
+    return DependencyStatus(
+        status="ready", detail=f"model {model!r} present (sidecar {state})"
+    )
+
+
+def _embedding_capability(request: Request) -> DependencyStatus:
+    """Embedded embedding capability; never gates overall readiness."""
+    settings: Settings = request.app.state.settings
+    provider = getattr(request.app.state, "embedding_provider", None)
+    if provider is None:
+        validation = validate_bundle(
+            settings.resolved_runtime_bundle_dir, verify_hashes=False
         )
-    return DependencyStatus(status="ready", detail=f"model {model!r} installed locally")
+        if validation.embedding_ok:
+            return DependencyStatus(status="ready", detail="embedded bundle present")
+        detail = validation.embedding.code or "EMBEDDING_ARTIFACT_BLOCKED"
+        if validation.embedding.reasons:
+            detail = f"{detail}: {validation.embedding.reasons[0]}"
+        return DependencyStatus(status="blocked", detail=detail)
+    if not provider.artifact_ok:
+        detail = "EMBEDDING_ARTIFACT_BLOCKED"
+        if provider.artifact_reasons:
+            detail = f"{detail}: {provider.artifact_reasons[0]}"
+        return DependencyStatus(status="blocked", detail=detail)
+    model = provider.model_id or "configured embedding model"
+    return DependencyStatus(
+        status="ready", detail=f"embedding model {model!r} present (loads lazily)"
+    )
 
 
 def _reranking_capability(settings: Settings) -> DependencyStatus:
@@ -246,7 +291,7 @@ def readiness(request: Request) -> JSONResponse:
             status="not_ready",
             dependencies={
                 "sqlite": DependencyStatus(status="not_initialized"),
-                "ollama": DependencyStatus(status="not_initialized"),
+                "embedding": DependencyStatus(status="not_initialized"),
                 "qdrant": DependencyStatus(status="not_initialized"),
                 "index": DependencyStatus(status="not_initialized"),
                 "retrieval": DependencyStatus(status="not_initialized"),
@@ -263,19 +308,19 @@ def readiness(request: Request) -> JSONResponse:
         database_name=info["database_name"],
     )
     overall_ready = sqlite_status.status == "ready"
-    ollama_up = _ollama_available(settings)
+    embedding_up = _embedding_capability(request).status == "ready"
     qdrant_up = _qdrant_available(settings)
     body = ReadinessResponse(
         status="ready" if overall_ready else "not_ready",
         dependencies={
             "sqlite": sqlite_status,
-            "ollama": DependencyStatus(status="ready" if ollama_up else "unavailable"),
+            "embedding": _embedding_capability(request),
             "qdrant": DependencyStatus(status="ready" if qdrant_up else "unavailable"),
             "index": _index_capability(
-                request, ollama_up=ollama_up, qdrant_up=qdrant_up
+                request, embedding_up=embedding_up, qdrant_up=qdrant_up
             ),
             "retrieval": _retrieval_capability(request),
-            "generation": _generation_capability(settings),
+            "generation": _generation_capability(request),
             "reranking": _reranking_capability(settings),
         },
     )

@@ -36,7 +36,7 @@ from ragbot.ingestion.import_service import DocumentImportService
 from ragbot.ingestion.indexing_worker import IndexingWorker
 from ragbot.ingestion.worker import IngestionWorker
 from ragbot.providers.base import GenerationChunk
-from ragbot.providers.ollama import OllamaError, OllamaUnavailable
+from ragbot.providers.llama_cpp import LlamaCppError, LlamaCppUnavailable
 from ragbot.retrieval.service import (
     RetrievalIndexUnavailable,
     RetrievalService,
@@ -322,7 +322,7 @@ def test_provider_failure_before_tokens_persists_failed_without_assistant(
     chat_id: str,
 ) -> None:
     _seeded_doc(tmp_path, database, settings, embedder, vector_index)
-    generator.script = [OllamaUnavailable("connection refused")]
+    generator.script = [LlamaCppUnavailable("connection refused")]
     prepared = service.prepare(
         chat_id=chat_id, query="zephyrquill", client_request_id="req-fail0"
     )
@@ -350,7 +350,7 @@ def test_provider_failure_mid_stream_persists_partial_as_failed(
     chat_id: str,
 ) -> None:
     _seeded_doc(tmp_path, database, settings, embedder, vector_index)
-    generator.script = ["partial answ", OllamaError("boom", status=500)]
+    generator.script = ["partial answ", LlamaCppError("boom", status=500)]
     prepared = service.prepare(
         chat_id=chat_id, query="zephyrquill", client_request_id="req-fail1"
     )
@@ -608,7 +608,9 @@ def test_missing_model_configuration_blocks_only_generation(
             "RAG_EMBED_MODEL": "fake-embed",
         }
     )
-    assert unconfigured.llm_model is None
+    # No embedded bundle in the temp app-data dir, and the provider
+    # reports no model identity: generation is blocked, search is not.
+    generator.model_id = None  # type: ignore[assignment]
     svc = GenerationService(database, unconfigured, retrieval, generator)
     with pytest.raises(GenerationNotConfigured):
         svc.prepare(chat_id=chat_id, query="zephyrquill", client_request_id="req-nocfg")

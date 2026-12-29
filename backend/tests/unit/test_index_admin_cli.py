@@ -21,7 +21,7 @@ def _run(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env.update(
         {
             "RAG_APP_DATA_DIR": str(tmp_path / "appdata"),
-            "RAG_OLLAMA_URL": "http://127.0.0.1:1",
+            "RAG_RUNTIME_BUNDLE_DIR": str(tmp_path / "no-bundle"),
             "RAG_QDRANT_URL": "http://127.0.0.1:1",
             "RAG_QDRANT_TIMEOUT_SECONDS": "1",
             "RAG_EMBEDDING_TIMEOUT_SECONDS": "1",
