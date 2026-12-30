@@ -89,6 +89,8 @@ def _sse(payloads):
 
 
 def _chat_body():
+    if CHAT == "crash-after-first":
+        return _sse([{"choices": [{"delta": {"content": "The "}}]}])
     if CHAT == "eof":
         return _sse([{"choices": [{"delta": {"content": "partial "}}]}])
     if CHAT == "malformed":
@@ -120,6 +122,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self._json({"status": "ok"})
+        elif self.path == "/props" and MODE == "no-props":
+            self._json({"error": "no props here"}, status=404)
         elif self.path == "/props":
             model_path = ARGS.get("--model", "")
             if MODE == "wrong-model":
@@ -142,6 +146,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"tokens": [0] * count})
             return
         if self.path == "/v1/chat/completions":
+            if CHAT == "crash-before-first":
+                os._exit(4)
             body = _chat_body()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -149,11 +155,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             self.wfile.flush()
+            if CHAT == "crash-after-first":
+                os._exit(4)
             return
         self._json({"error": "not found"}, status=404)
 
 
-port = int(ARGS.get("--port", "0"))
+port = int(os.environ.get("FAKE_SIDECAR_FORCE_PORT") or ARGS.get("--port", "0"))
 server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
 server.daemon_threads = True
 server.serve_forever()
